@@ -13,6 +13,7 @@ mod build;
 mod compose;
 mod gen;
 mod laws;
+mod tolerance;
 
 use proptest::strategy::Strategy;
 use proptest::test_runner::{Config, RngAlgorithm, TestCaseError, TestError, TestRng, TestRunner};

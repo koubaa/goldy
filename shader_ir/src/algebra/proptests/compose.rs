@@ -5,7 +5,6 @@ use super::check;
 use super::gen::region;
 use super::laws::{data, eval, exact, parcels, Data};
 use crate::algebra::*;
-use proptest::prelude::*;
 use proptest::test_runner::TestCaseError;
 use std::cell::Cell;
 

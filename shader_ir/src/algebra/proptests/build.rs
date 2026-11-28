@@ -4,7 +4,7 @@
 //! guarded by a select `v < extent` that [`Region::validate`] refines. A read of an
 //! empty value is a literal unless an enclosing extent is zero, where nothing runs.
 
-use super::gen::{Axis, Layout, Order, RegionSpec, Store, TermSpec, EXTENTS, POOL};
+use super::gen::{Axis, Layout, Order, RegionSpec, Store, TermSpec, EXTENTS, LONG, LONG_EXTENTS, POOL};
 use crate::algebra::*;
 
 pub(super) struct Built {
@@ -17,7 +17,10 @@ pub(super) struct Built {
 }
 
 pub(super) fn extent(b: u8) -> u32 {
-    EXTENTS[b as usize % EXTENTS.len()]
+    match b.checked_sub(LONG) {
+        Some(l) => LONG_EXTENTS[l as usize % LONG_EXTENTS.len()],
+        None => EXTENTS[b as usize % EXTENTS.len()],
+    }
 }
 
 fn shape(spec: &[u8]) -> Vec<u32> {

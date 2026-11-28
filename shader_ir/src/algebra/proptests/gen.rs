@@ -15,6 +15,11 @@ pub(super) const EXTENTS: [u32; 10] = [1, 2, 3, 5, 7, 4, 8, 13, 0, 16];
 /// binders that collide with its reader's indices.
 pub(super) const POOL: usize = 4;
 
+/// Extent bytes from here on select [`LONG_EXTENTS`], which only reductions under a
+/// tolerance use.
+pub(super) const LONG: u8 = 250;
+pub(super) const LONG_EXTENTS: [u32; 6] = [31, 64, 97, 128, 200, 256];
+
 #[derive(Debug, Clone)]
 pub(super) enum Axis {
     Var(u8),
@@ -35,7 +40,7 @@ pub(super) struct AffineSpec {
     pub param: i8,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub(super) enum Order {
     Sequential,
     Lanes { lanes: u8, accumulators: u8 },
@@ -151,7 +156,7 @@ fn affine() -> impl Strategy<Value = AffineSpec> {
         .prop_map(|(terms, constant, param)| AffineSpec { terms, constant, param })
 }
 
-fn order() -> impl Strategy<Value = Order> {
+pub(super) fn order() -> impl Strategy<Value = Order> {
     prop_oneof![
         2 => Just(Order::Sequential),
         1 => (0u8..4, 1u8..4).prop_map(|(l, a)| Order::Lanes { lanes: 1 << l, accumulators: a }),
@@ -168,7 +173,7 @@ fn binary() -> impl Strategy<Value = BinaryOp> {
     prop::sample::select(vec![Add, Sub, Mul, Div, Min, Max])
 }
 
-fn reduce_op() -> impl Strategy<Value = ReduceOp> {
+pub(super) fn reduce_op() -> impl Strategy<Value = ReduceOp> {
     prop_oneof![3 => Just(ReduceOp::Sum), 1 => Just(ReduceOp::Max), 1 => Just(ReduceOp::Min)]
 }
 
@@ -176,7 +181,7 @@ fn cmp() -> impl Strategy<Value = CmpOp> {
     prop::sample::select(vec![CmpOp::Lt, CmpOp::Le, CmpOp::Eq, CmpOp::Ne])
 }
 
-fn read() -> impl Strategy<Value = TermSpec> {
+pub(super) fn read() -> impl Strategy<Value = TermSpec> {
     (any::<u8>(), prop::collection::vec(axis(), 0..3)).prop_map(|(value, axes)| TermSpec::Read { value, axes })
 }
 
@@ -195,11 +200,11 @@ pub(super) fn term() -> impl Strategy<Value = TermSpec> {
             2 => (affine(), cmp(), affine(), boxed(), boxed()).prop_map(|(lhs, cmp, rhs, then, otherwise)| {
                 TermSpec::Select { lhs, cmp, rhs, then, otherwise }
             }),
-            2 => (reduce_op(), order(), any::<u8>(), any::<u8>(), boxed()).prop_map(
+            2 => (reduce_op(), order(), short(), any::<u8>(), boxed()).prop_map(
                 |(op, order, extent, binder, body)| TermSpec::Reduce { op, order, extent, binder, body }
             ),
             // A contraction: the product of two reads under one sum.
-            2 => (order(), any::<u8>(), any::<u8>(), read(), read()).prop_map(|(order, extent, binder, a, b)| {
+            2 => (order(), short(), any::<u8>(), read(), read()).prop_map(|(order, extent, binder, a, b)| {
                 TermSpec::Reduce {
                     op: ReduceOp::Sum,
                     order,
@@ -212,11 +217,16 @@ pub(super) fn term() -> impl Strategy<Value = TermSpec> {
     })
 }
 
-fn shape() -> impl Strategy<Value = Vec<u8>> {
-    prop::collection::vec(any::<u8>(), 0..3)
+/// An extent byte below [`LONG`].
+fn short() -> impl Strategy<Value = u8> {
+    0..LONG
 }
 
-fn input() -> impl Strategy<Value = InputSpec> {
+pub(super) fn shape() -> impl Strategy<Value = Vec<u8>> {
+    prop::collection::vec(short(), 0..3)
+}
+
+pub(super) fn input() -> impl Strategy<Value = InputSpec> {
     let layout = prop_oneof![
         3 => Just(Layout::Packed),
         1 => Just(Layout::Transposed),
