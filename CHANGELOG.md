@@ -335,6 +335,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Fusion promotes on the same frame whether the compile cache is warm or cold** —
+  fused compiles are cached per runtime, and a scheme whose regions a sibling scheme had
+  already compiled used to promote on the submit that planned them, a frame earlier than
+  a cold compile. The planning submit now never promotes; the plan promotes on the first
+  later submit at which all its regions have compiled, whichever scheme compiled them, so
+  a warm cache saves the compile but not a frame. Waiting for a scheme's fused compiles
+  (`test_support::wait_for_fusion_compiles`) also waits for regions a sibling is still
+  compiling.
+
 - **Submits no longer scan every stamp for a narrowed view** — cross-submit sync looked
   up a resource without a stamp of its own (a range of a buffer, as narrowed views
   declare) by scanning the whole stamp registry, once per such resource on every submit.

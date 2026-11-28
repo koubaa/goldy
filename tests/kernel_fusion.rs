@@ -764,6 +764,44 @@ fn main() {
                 Ok(())
             }
         }),
+        libtest_mimic::Trial::test("a_sibling_scheme_does_not_move_promotion_gpu", {
+            let device = Arc::clone(&device);
+            move || {
+                let _pins = auto_fusion_pins();
+                let k = Chain {
+                    scale: scale::Kernel::prepare(&device)?,
+                    bias: bias::Kernel::prepare(&device)?,
+                };
+                let want = chain_reference(1.0, false);
+                let ctx = device.create_context()?;
+
+                // The sibling settles and plans the chain, leaving its compile in flight.
+                let sibling_p = buffers(&device, &[input_data(), sentinel(), sentinel()])?;
+                let mut sibling = fusing(&ctx);
+                record_chain(&mut sibling, &k, &sibling_p)?;
+                submit_and_check(&mut sibling, &sibling_p, &want, "sibling frame 1")?;
+                drop(sibling.submit()?);
+
+                // Whether that compile is running, done, or was cached before, this scheme
+                // settles, plans and promotes on the same frames as a cold one.
+                let p = buffers(&device, &[input_data(), sentinel(), sentinel()])?;
+                let mut scheme = fusing(&ctx);
+                record_chain(&mut scheme, &k, &p)?;
+                for f in 1..=3 {
+                    assert_eq!(scheme.executed_node_count(), 2, "frame {f} runs as recorded");
+                    submit_and_check(&mut scheme, &p, &want, &format!("frame {f}"))?;
+                }
+                assert_eq!(scheme.executed_node_count(), 1);
+                let stats = scheme.replay_stats();
+                assert_eq!(stats.fusion_promotions, 1);
+                assert_eq!(stats.records, 2);
+
+                goldy::test_support::wait_for_fusion_compiles(&mut sibling);
+                submit_and_check(&mut sibling, &sibling_p, &want, "sibling frame 3")?;
+                assert_eq!(sibling.executed_node_count(), 1);
+                Ok(())
+            }
+        }),
         libtest_mimic::Trial::test("matched_rounding_follows_the_device_contraction_gpu", {
             let device = Arc::clone(&device);
             move || {
@@ -878,7 +916,8 @@ fn main() {
                 assert_eq!(scheme.executed_node_count(), 1);
 
                 // A neighbour read of the fused output stays unfused; recording drops the
-                // plan, and the cached fused pipeline promotes again once it settles.
+                // plan, and the cached fused pipeline promotes again on the same frames as
+                // a cold compile, without compiling again.
                 shift_k
                     .invoke(&p[2], &p[3], N)
                     .over_1d(N)
@@ -886,6 +925,8 @@ fn main() {
                 assert_eq!(scheme.executed_node_count(), 3);
                 let want = chain_reference(4.0, true);
                 submit_and_check(&mut scheme, &p, &want, "settling after shift")?;
+                submit_and_check(&mut scheme, &p, &want, "planning after shift")?;
+                assert_eq!(scheme.executed_node_count(), 3, "a cache hit plans like a miss");
                 submit_and_check(&mut scheme, &p, &want, "re-promoted")?;
                 assert_eq!(scheme.executed_node_count(), 2);
                 let stats = scheme.replay_stats();
