@@ -2434,10 +2434,6 @@ impl Scheme {
         self.ctx.runtime().adapter().get_info().name
     }
 
-    pub(crate) fn library_matmul(&self) -> bool {
-        self.ctx.runtime().adapter().library_matmul()
-    }
-
     pub(crate) fn register_stamp(&mut self, resource: ResourceId, stamp: std::sync::Arc<crate::parcel::ParcelStamp>) {
         self.desc.register_stamp_parts(resource, stamp);
     }

@@ -10,17 +10,7 @@ use cocoa::base::{id, nil};
 use objc::{class, msg_send, sel, sel_impl};
 
 #[link(name = "MetalPerformanceShaders", kind = "framework")]
-extern "C" {
-    fn MPSSupportsMTLDevice(device: id) -> objc::runtime::BOOL;
-}
-
-/// Whether Metal Performance Shaders supports `device`, as Apple's
-/// [`MPSSupportsMTLDevice`](https://developer.apple.com/documentation/metalperformanceshaders/mpssupportsmtldevice(_:))
-/// reports. Its kernels encode on an unsupported device but write nothing.
-pub(super) fn supported(device: &::metal::DeviceRef) -> bool {
-    use foreign_types::ForeignTypeRef;
-    unsafe { MPSSupportsMTLDevice(device.as_ptr() as id) != objc::runtime::NO }
-}
+extern "C" {}
 
 const MPS_DATA_TYPE_FLOAT32: u32 = 0x10000000 | 32;
 

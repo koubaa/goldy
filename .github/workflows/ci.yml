@@ -189,6 +189,9 @@ jobs:
     env:
       MTL_DEBUG_LAYER: "1"
       MTL_SHADER_VALIDATION: "1"
+      # MPS kernels encode and write nothing on this runner's virtual GPU, though
+      # MPSSupportsMTLDevice reports it supported; run matmuls on the stdlib kernels.
+      GOLDY_MATMUL: fallback
     steps:
       - uses: actions/checkout@v6
 

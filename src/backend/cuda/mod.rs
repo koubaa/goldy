@@ -3888,7 +3888,6 @@ impl GpuBackend for CudaBackend {
             matrix_multiply: major >= 8,
             // NVRTC compiles with `--fmad=true`; `__fadd_rn`-style intrinsics hold.
             fp_contraction: crate::FpContraction::Unmarked,
-            library_matmul: true,
             ..crate::runtime::RuntimeCapabilities::default()
         }
     }
