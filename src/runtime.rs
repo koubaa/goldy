@@ -39,7 +39,7 @@ use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 /// Unique ID generator for temp directories
 static REGISTRY_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -348,11 +348,10 @@ impl Adapter {
                 bookkeeping: Arc::new(crate::parcel::PoolBookkeeping::new()),
                 owns_backend_device: true,
                 slang: Arc::new(OnceLock::new()),
-                stdlib_matmul: Mutex::default(),
+                shared_kernels: Arc::default(),
                 validation,
                 compute_partition_split,
                 storage_binding_range,
-                fusion_compiles: crate::fusion_plan::new_compile_cache(),
             }),
         })
     }
@@ -652,16 +651,47 @@ pub(crate) struct DeviceInner {
     pub(crate) owns_backend_device: bool,
     /// Frontend Slang session for compile-outside-mutex. Shared across device aliases.
     pub(crate) slang: Arc<OnceLock<Arc<SlangCompiler>>>,
-    /// Lazily compiled stdlib MatMul kernels, indexed by [`crate::ops::matmul::MatMulFallback`].
-    pub(crate) stdlib_matmul: Mutex<[Option<Arc<crate::ops::matmul::StdlibMatMulPipelines>>; 6]>,
+    /// The contexts' [`SharedKernels`], held weakly. Shared across device aliases.
+    shared_kernels: Arc<Mutex<Weak<SharedKernels>>>,
     /// The backend's [`Validation`], read once so hot paths need not lock the backend.
     pub(crate) validation: Validation,
     /// Partition policy for this runtime. See [`resolve_compute_partition_split`].
     compute_partition_split: ComputePartitionSplit,
     /// Bytes one storage binding addresses on this runtime. See [`Runtime::storage_binding_range`].
     storage_binding_range: u64,
-    /// Fused-kernel compiles, shared by every scheme on this device.
-    pub(crate) fusion_compiles: std::sync::Arc<crate::fusion_plan::CompileCache>,
+}
+
+/// Kernels compiled once for every context on a runtime.
+///
+/// Each cached pipeline holds its runtime, so the runtime holds this only weakly:
+/// the contexts own it, and it drops with the last of them.
+#[derive(Default)]
+pub(crate) struct SharedKernels {
+    /// Fused-kernel compiles, shared by every scheme on this runtime.
+    pub(crate) fusion_compiles: Arc<crate::fusion_plan::CompileCache>,
+    /// Lazily compiled stdlib MatMul kernels, indexed by [`crate::ops::matmul::MatMulFallback`].
+    stdlib_matmul: Mutex<[Option<Arc<crate::ops::matmul::StdlibMatMulPipelines>>; 6]>,
+}
+
+impl SharedKernels {
+    pub(crate) fn stdlib_matmul_f32(
+        &self,
+        runtime: &Runtime,
+        kind: crate::ops::matmul::MatMulFallback,
+        policy: crate::ArithmeticPolicy,
+    ) -> Result<Arc<crate::compute::ComputePipeline>, GoldyError> {
+        let index = kind as usize;
+        if let Some(kernel) = self.stdlib_matmul.lock().unwrap()[index].clone() {
+            return kernel.select(policy).map_err(GoldyError::Backend);
+        }
+        let kernel = Arc::new(crate::ops::matmul::prepare_stdlib(runtime, kind, policy).map_err(GoldyError::Backend)?);
+        let mut slots = self.stdlib_matmul.lock().unwrap();
+        if let Some(existing) = slots[index].as_ref() {
+            return existing.select(policy).map_err(GoldyError::Backend);
+        }
+        slots[index] = Some(Arc::clone(&kernel));
+        kernel.select(policy).map_err(GoldyError::Backend)
+    }
 }
 
 impl Clone for Runtime {
@@ -814,11 +844,10 @@ impl Runtime {
                 bookkeeping: Arc::new(crate::parcel::PoolBookkeeping::new()),
                 owns_backend_device: false,
                 slang: Arc::clone(&self.inner.slang),
-                stdlib_matmul: Mutex::default(),
+                shared_kernels: Arc::clone(&self.inner.shared_kernels),
                 validation: self.inner.validation,
                 compute_partition_split: self.inner.compute_partition_split,
                 storage_binding_range: self.inner.storage_binding_range,
-                fusion_compiles: Arc::clone(&self.inner.fusion_compiles),
             }),
         }
     }
@@ -1006,22 +1035,14 @@ impl Runtime {
         self.inner.validation
     }
 
-    pub(crate) fn stdlib_matmul_f32(
-        &self,
-        kind: crate::ops::matmul::MatMulFallback,
-        policy: crate::ArithmeticPolicy,
-    ) -> Result<Arc<crate::compute::ComputePipeline>, GoldyError> {
-        let index = kind as usize;
-        if let Some(kernel) = self.inner.stdlib_matmul.lock().unwrap()[index].clone() {
-            return kernel.select(policy).map_err(GoldyError::Backend);
-        }
-        let kernel = Arc::new(crate::ops::matmul::prepare_stdlib(self, kind, policy).map_err(GoldyError::Backend)?);
-        let mut slots = self.inner.stdlib_matmul.lock().unwrap();
-        if let Some(existing) = slots[index].as_ref() {
-            return existing.select(policy).map_err(GoldyError::Backend);
-        }
-        slots[index] = Some(Arc::clone(&kernel));
-        kernel.select(policy).map_err(GoldyError::Backend)
+    /// The kernels every live context on this runtime shares; a new set when none is live.
+    pub(crate) fn shared_kernels(&self) -> Arc<SharedKernels> {
+        let mut slot = self.inner.shared_kernels.lock().unwrap();
+        slot.upgrade().unwrap_or_else(|| {
+            let kernels = Arc::new(SharedKernels::default());
+            *slot = Arc::downgrade(&kernels);
+            kernels
+        })
     }
 
     /// Check if the device is still valid.
@@ -1417,11 +1438,10 @@ impl Runtime {
                 bookkeeping: Arc::new(crate::parcel::PoolBookkeeping::new()),
                 owns_backend_device: true,
                 slang: Arc::new(OnceLock::new()),
-                stdlib_matmul: Mutex::default(),
+                shared_kernels: Arc::default(),
                 validation,
                 compute_partition_split,
                 storage_binding_range,
-                fusion_compiles: crate::fusion_plan::new_compile_cache(),
             }),
         })
     }
