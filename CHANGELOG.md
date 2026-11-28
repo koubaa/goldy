@@ -353,6 +353,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   device and every allocation on it. The caches now belong to the runtime's contexts and
   drop with the last of them; schemes on live contexts still share one compile.
 
+- **Parallel C++ example builds no longer race on runtime libraries** — every example
+  copied `goldy_ffi` and the Slang libraries into the shared examples directory after
+  linking, and `cmake -E copy_if_different` unlinks and recreates its destination, so two
+  examples linking at once could fail the build. One `goldy_examples_runtime` target now
+  copies them once, before the examples link.
+
 - **A gathered product past the slabs keeps its epilogue** — a fused kernel whose
   slab index was past the slab count stored zero for every output of the part, so an
   epilogue that adds a vector stored zero instead of that vector. The zero now replaces the

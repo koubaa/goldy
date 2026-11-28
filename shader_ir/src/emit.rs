@@ -91,6 +91,10 @@ pub const VIRTUAL_ENTRY_NAME: &str = "cs_main";
 /// compile without it takes the portable form.
 pub const SUBGROUP_WIDTH_DEFINE: &str = "GOLDY_SUBGROUP_WIDTH";
 
+/// Preprocessor macro set when compiling generated kernels under exact / match-recorded
+/// floating-point rules (`ArithmeticPolicy::MatchRecorded`).
+pub const PRECISE_MATH_DEFINE: &str = "_GOLDY_PRECISE_MATH";
+
 /// A tensor parameter's place in the entry's packed [`TENSOR_META_PARAM`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TensorSlot {
@@ -424,6 +428,13 @@ fn emit_stmt(out: &mut String, stmt: &Stmt, level: usize, builtins: &BuiltinMask
             scratch,
             dest,
         } => emit_workgroup_reduce(out, level, *op, *n, val, scratch, dest, builtins, tensor_slots),
+        Stmt::LaneGroupSum {
+            group,
+            n,
+            val,
+            scratch,
+            dest,
+        } => emit_lane_group_sum(out, level, *group, *n, val, scratch, dest, builtins, tensor_slots),
         Stmt::WorkgroupSoftmax {
             n,
             buf,
@@ -468,9 +479,17 @@ fn emit_subgroup_tree(out: &mut String, level: usize, op: WorkgroupReduceOp, ext
     // Slang lowers `WaveReadLaneAt` on CUDA by synthesizing an active mask, which puts a
     // warp vote on every branch of the calling function. Every lane of every subgroup
     // runs this loop, so the full mask is exact, and `__shfl_sync` waits for all of them.
+    // Metal and WGSL have no masked shuffle intrinsic, and lower `WaveReadLaneAt` directly
+    // to `simd_shuffle` / `subgroupShuffle`.
+    out.push_str("#if defined(__METAL__) || defined(__WGSL__)\n");
+    out.push_str(&format!(
+        "{inner}float _goldy_other = WaveReadLaneAt(_goldy_red, int(_goldy_lane ^ _goldy_s));\n"
+    ));
+    out.push_str("#else\n");
     out.push_str(&format!(
         "{inner}float _goldy_other = WaveMaskReadLaneAt(0xFFFFFFFFu, _goldy_red, int(_goldy_lane ^ _goldy_s));\n"
     ));
+    out.push_str("#endif\n");
     out.push_str(&format!("{inner}bool _goldy_upper = (_goldy_lane & _goldy_s) != 0u;\n"));
     out.push_str(&format!("{inner}_goldy_red = {combined};\n"));
     out.push_str(&format!("{pad}}}\n"));
@@ -542,6 +561,94 @@ fn emit_workgroup_reduce(
     out.push_str(&format!("{body}}}\n"));
     out.push_str(&format!("{body}GroupMemoryBarrierWithGroupSync();\n"));
     out.push_str(&format!("{body}_goldy_red = {scratch}[0];\n"));
+    out.push_str(&format!("{body}GroupMemoryBarrierWithGroupSync();\n"));
+    out.push_str(&format!("{inner}}}\n"));
+
+    out.push_str(&format!(
+        "{inner}{} = _goldy_red;\n",
+        emit_expr(dest, builtins, tensor_slots)
+    ));
+    out.push_str(&format!("{pad}}}\n"));
+}
+
+/// Sum `val` within each contiguous `group`-lane slice (`_goldy_lid.x / group`) of an
+/// `[n, 1, 1]` workgroup, delivering the slice sum on lane `0` of each slice.
+///
+/// When [`SUBGROUP_WIDTH_DEFINE`] `w` holds whole `group`-lane slices (`w >= group`,
+/// `w % group == 0`, `n % w == 0`), lanes exchange in registers without workgroup
+/// memory or barriers: `WaveActiveSum` (`simd_sum` on Metal) under relaxed math when
+/// `w == group`, and the `ReduceOrder::Lanes` butterfly under [`PRECISE_MATH_DEFINE`]
+/// or wider subgroups. Otherwise falls back to `scratch` with a trailing barrier so
+/// back-to-back calls can reuse the same array.
+#[allow(clippy::too_many_arguments)]
+fn emit_lane_group_sum(
+    out: &mut String,
+    level: usize,
+    group: u32,
+    n: u32,
+    val: &Expr,
+    scratch: &str,
+    dest: &Expr,
+    builtins: &BuiltinMask,
+    tensor_slots: &TensorSlots,
+) {
+    let pad = indent(level);
+    let inner = indent(level + 1);
+    let body = indent(level + 2);
+    let nested = indent(level + 3);
+    let deep = indent(level + 4);
+    let width = SUBGROUP_WIDTH_DEFINE;
+    let precise = PRECISE_MATH_DEFINE;
+    let half = group / 2;
+    let mask = group - 1;
+    out.push_str(&format!("{pad}{{\n"));
+    out.push_str(&format!(
+        "{inner}float _goldy_red = {};\n",
+        emit_expr(val, builtins, tensor_slots)
+    ));
+
+    out.push_str(&format!("#if defined({width})\n"));
+    out.push_str(&format!(
+        "{inner}if ({width} >= {group} && ({width} % {group}) == 0 && ({n} % {width}) == 0) {{\n"
+    ));
+    out.push_str(&format!("#if !defined({precise})\n"));
+    out.push_str(&format!("{body}if ({width} == {group}) {{\n"));
+    out.push_str(&format!("{nested}_goldy_red = WaveActiveSum(_goldy_red);\n"));
+    out.push_str(&format!("{body}}} else\n"));
+    out.push_str("#endif\n");
+    out.push_str(&format!("{body}{{\n"));
+    out.push_str(&format!("{nested}uint _goldy_lane = WaveGetLaneIndex();\n"));
+    out.push_str(&format!(
+        "{nested}for (uint _goldy_s = {half}u; _goldy_s > 0u; _goldy_s >>= 1u) {{\n"
+    ));
+    out.push_str("#if defined(__METAL__) || defined(__WGSL__)\n");
+    out.push_str(&format!(
+        "{deep}float _goldy_other = WaveReadLaneAt(_goldy_red, int(_goldy_lane ^ _goldy_s));\n"
+    ));
+    out.push_str("#else\n");
+    out.push_str(&format!(
+        "{deep}float _goldy_other = WaveMaskReadLaneAt(0xFFFFFFFFu, _goldy_red, int(_goldy_lane ^ _goldy_s));\n"
+    ));
+    out.push_str("#endif\n");
+    out.push_str(&format!("{deep}_goldy_red = _goldy_red + _goldy_other;\n"));
+    out.push_str(&format!("{nested}}}\n"));
+    out.push_str(&format!("{body}}}\n"));
+    out.push_str(&format!("{inner}}} else\n"));
+    out.push_str("#endif\n");
+
+    out.push_str(&format!("{inner}{{\n"));
+    out.push_str(&format!("{body}{scratch}[_goldy_lid.x] = _goldy_red;\n"));
+    out.push_str(&format!("{body}GroupMemoryBarrierWithGroupSync();\n"));
+    out.push_str(&format!(
+        "{body}for (uint _goldy_s = {half}u; _goldy_s > 0u; _goldy_s >>= 1u) {{\n"
+    ));
+    out.push_str(&format!("{nested}if ((_goldy_lid.x & {mask}u) < _goldy_s)\n"));
+    out.push_str(&format!(
+        "{nested}    {scratch}[_goldy_lid.x] = {scratch}[_goldy_lid.x] + {scratch}[_goldy_lid.x + _goldy_s];\n"
+    ));
+    out.push_str(&format!("{nested}GroupMemoryBarrierWithGroupSync();\n"));
+    out.push_str(&format!("{body}}}\n"));
+    out.push_str(&format!("{body}_goldy_red = {scratch}[_goldy_lid.x];\n"));
     out.push_str(&format!("{body}GroupMemoryBarrierWithGroupSync();\n"));
     out.push_str(&format!("{inner}}}\n"));
 
@@ -1045,15 +1152,13 @@ mod tests {
             out
         };
         let sum = reduce(WorkgroupReduceOp::Sum);
-        let hierarchical = sum
-            .split("#if defined(GOLDY_SUBGROUP_WIDTH)\n")
-            .nth(1)
-            .and_then(|rest| rest.split("#endif\n").next())
-            .expect("guarded subgroup form");
+        let (hierarchical, portable) = sum
+            .split_once("#if defined(GOLDY_SUBGROUP_WIDTH)\n")
+            .and_then(|(_, rest)| rest.split_once("    } else\n#endif\n"))
+            .expect("guarded subgroup and portable forms");
         assert!(hierarchical.starts_with(
             "    if (GOLDY_SUBGROUP_WIDTH <= 256 && 256 <= GOLDY_SUBGROUP_WIDTH * GOLDY_SUBGROUP_WIDTH) {\n"
         ));
-        assert!(hierarchical.ends_with("    } else\n"));
         assert_eq!(hierarchical.matches("GroupMemoryBarrierWithGroupSync();").count(), 2);
         assert_eq!(
             hierarchical
@@ -1061,13 +1166,17 @@ mod tests {
                 .count(),
             2
         );
-        assert!(!hierarchical.contains("WaveReadLaneAt"));
+        assert_eq!(
+            hierarchical
+                .matches("WaveReadLaneAt(_goldy_red, int(_goldy_lane ^ _goldy_s))")
+                .count(),
+            2
+        );
         assert!(hierarchical.contains("scratch[_goldy_lid.x / uint(GOLDY_SUBGROUP_WIDTH)] = _goldy_red;"));
         assert!(hierarchical.contains("_goldy_red = scratch[_goldy_lane & (_goldy_parts - 1u)];"));
         assert!(hierarchical.contains(
             "_goldy_red = (_goldy_upper ? _goldy_other : _goldy_red) + (_goldy_upper ? _goldy_red : _goldy_other);"
         ));
-        let portable = sum.split("#endif\n").nth(1).expect("portable form");
         assert!(!portable.contains("Wave"));
         assert_eq!(portable.matches("GroupMemoryBarrierWithGroupSync();").count(), 4);
         assert!(portable.ends_with(
@@ -1077,6 +1186,38 @@ mod tests {
         assert!(reduce(WorkgroupReduceOp::Max).contains(
             "_goldy_red = max((_goldy_upper ? _goldy_other : _goldy_red), (_goldy_upper ? _goldy_red : _goldy_other));"
         ));
+    }
+
+    #[test]
+    fn lane_group_sum_emits_wave_active_exact_butterfly_and_portable_forms() {
+        let mut out = String::new();
+        emit_stmt(
+            &mut out,
+            &Stmt::LaneGroupSum {
+                group: 32,
+                n: 128,
+                val: Expr::Var("v".into()),
+                scratch: "scratch".into(),
+                dest: Expr::Var("v".into()),
+            },
+            0,
+            &BuiltinMask {
+                local_id: true,
+                ..BuiltinMask::NONE
+            },
+            &HashMap::new(),
+        );
+        let (subgroup, portable) = out
+            .split_once("#if defined(GOLDY_SUBGROUP_WIDTH)\n")
+            .and_then(|(_, rest)| rest.split_once("\n    } else\n#endif\n"))
+            .expect("subgroup and portable forms");
+        assert!(subgroup.contains("_goldy_red = WaveActiveSum(_goldy_red);"));
+        assert!(subgroup.contains("#if !defined(_GOLDY_PRECISE_MATH)"));
+        assert!(subgroup.contains("WaveReadLaneAt(_goldy_red, int(_goldy_lane ^ _goldy_s))"));
+        assert!(subgroup.contains("WaveMaskReadLaneAt(0xFFFFFFFFu, _goldy_red, int(_goldy_lane ^ _goldy_s))"));
+        assert!(!subgroup.contains("GroupMemoryBarrierWithGroupSync"));
+        assert!(!portable.contains("Wave"));
+        assert_eq!(portable.matches("GroupMemoryBarrierWithGroupSync();").count(), 3);
     }
 
     #[test]

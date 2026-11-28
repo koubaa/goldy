@@ -257,10 +257,14 @@ pub(crate) fn library_matmul(
         .iter()
         .zip(kinds)
         .all(|((o, _), kind)| o.leading_dim == packed_leading_dim(desc, kind));
-    if fallback != MatMulFallback::Gemm || !packed {
+    if !matches!(
+        fallback,
+        MatMulFallback::Gemm | MatMulFallback::GemvPanel | MatMulFallback::GemmRowPanel
+    ) || !packed
+    {
         return None;
     }
-    let site = matmul(desc, fallback, operands, None)?;
+    let site = matmul(desc, MatMulFallback::Gemm, operands, None)?;
     Some(SemanticSite { exact: false, ..site })
 }
 
@@ -399,6 +403,27 @@ pub(crate) fn matmul(
         | MatMulFallback::GemmBf16
         | MatMulFallback::GemvIndexed => {
             return None;
+        }
+        MatMulFallback::GemvPanel | MatMulFallback::GemmRowPanel => {
+            let (lda, ldb, ldc) = (
+                i64::from(a.leading_dim),
+                i64::from(b.leading_dim),
+                i64::from(c.leading_dim),
+            );
+            let a_strides = if desc.transpose_a { [1, lda] } else { [lda, 1] };
+            let b_strides = if desc.transpose_b { [1, ldb] } else { [ldb, 1] };
+            let order = match fallback {
+                MatMulFallback::GemvPanel => GEMV_ORDER,
+                _ => ReduceOrder::Sequential,
+            };
+            Contraction {
+                extents: vec![m, n, k],
+                lhs: operand("A", &[m, k], pa, a, &a_strides)?,
+                rhs: operand("B", &[k, n], pb, b, &b_strides)?,
+                out: operand("C", &[m, n], pc, c, &[ldc, 1])?,
+                labels: [vec![0, 2], vec![2, 1], vec![0, 1]],
+                order,
+            }
         }
         MatMulFallback::Gemm => {
             let (m64, n64, k64) = (i64::from(m), i64::from(n), i64::from(k));
