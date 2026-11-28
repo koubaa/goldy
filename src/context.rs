@@ -34,8 +34,10 @@ pub struct ContextGpuTiming {
 
 /// Maximum disjoint intervals retained for out-of-order completion callbacks before
 /// retiring the oldest interval into `settled_busy_ns`.
+#[cfg(any(all(target_os = "macos", feature = "metal"), test))]
 const GPU_TIMING_REORDER_WINDOW: usize = 64;
 
+#[cfg(any(all(target_os = "macos", feature = "metal"), test))]
 #[derive(Default)]
 struct GpuTimingState {
     base_time_s: Option<f64>,
@@ -47,11 +49,12 @@ struct GpuTimingState {
 
 #[derive(Default)]
 pub(crate) struct GpuTimingAccumulator {
+    #[cfg(any(all(target_os = "macos", feature = "metal"), test))]
     state: Mutex<GpuTimingState>,
 }
 
 impl GpuTimingAccumulator {
-    #[allow(dead_code)]
+    #[cfg(any(all(target_os = "macos", feature = "metal"), test))]
     pub(crate) fn record_interval_secs(&self, start_s: f64, end_s: f64) {
         let mut st = self.state.lock().unwrap();
         st.completed_cbs = st.completed_cbs.saturating_add(1);
@@ -86,11 +89,18 @@ impl GpuTimingAccumulator {
     }
 
     pub(crate) fn snapshot(&self) -> ContextGpuTiming {
-        let st = self.state.lock().unwrap();
-        let window_ns: u64 = st.window.iter().map(|&(s, e)| e - s).sum();
-        ContextGpuTiming {
-            busy_ns: st.settled_busy_ns.saturating_add(window_ns),
-            completed_command_buffers: st.completed_cbs,
+        #[cfg(any(all(target_os = "macos", feature = "metal"), test))]
+        {
+            let st = self.state.lock().unwrap();
+            let window_ns: u64 = st.window.iter().map(|&(s, e)| e - s).sum();
+            ContextGpuTiming {
+                busy_ns: st.settled_busy_ns.saturating_add(window_ns),
+                completed_command_buffers: st.completed_cbs,
+            }
+        }
+        #[cfg(not(any(all(target_os = "macos", feature = "metal"), test)))]
+        {
+            ContextGpuTiming::default()
         }
     }
 }
@@ -448,19 +458,6 @@ impl Context {
     /// the host function runs (there is no GPU queue to carry the wait).
     pub(crate) fn wait_until_epoch(&self, epoch: crate::timeline::Epoch) -> Result<(), GoldyError> {
         self.wait_until_context(epoch.context, epoch.value)
-    }
-
-    /// Non-blocking check whether `epoch` has retired on its producer context.
-    pub(crate) fn is_epoch_ready(&self, epoch: crate::timeline::Epoch) -> bool {
-        if epoch.context == self.inner.handle {
-            self.gpu_progress() >= epoch.value
-        } else {
-            self.inner
-                .device
-                .context_gpu_progress(epoch.context)
-                .unwrap_or(u64::MAX)
-                >= epoch.value
-        }
     }
 
     fn wait_until_context(&self, ctx: ContextHandle, value: TimelineValue) -> Result<(), GoldyError> {

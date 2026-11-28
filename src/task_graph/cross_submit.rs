@@ -826,7 +826,7 @@ impl CrossSubmitScratch {
     ///
     /// Clean retained submits cache these inputs so the hot path only reads
     /// current epochs and derives waits; it does not rescan GraphIR.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn plan_precomputed(
         &mut self,
         net: &ResourceKeyMap<NetAccess>,

@@ -151,8 +151,6 @@ pub struct Submission {
     /// Pool generation snapshotted when each present claim's drawable was acquired.
     #[cfg(feature = "graphics")]
     claim_generations: Vec<u64>,
-    /// Selected slot index per multi-buffered `HostSink` (`(sink_index, slot_index)`).
-    host_sink_slots: Vec<(u32, usize)>,
 }
 
 impl Drop for Submission {
@@ -200,12 +198,6 @@ impl Submission {
 
     pub(crate) fn context(&self) -> &Context {
         &self.ctx
-    }
-
-    pub(crate) fn host_sink_slot(&self, sink_index: u32) -> Option<usize> {
-        self.host_sink_slots
-            .iter()
-            .find_map(|&(idx, slot)| (idx == sink_index).then_some(slot))
     }
 
     /// True when this submission's GPU work has retired.
@@ -725,8 +717,6 @@ impl GroupBuilder<'_> {
     }
 }
 
-const HOST_SINK_DEPOSIT_ID_BASE: u32 = 1 << 30;
-
 /// Snapshot of dirty/replay state taken at the start of [`Scheme::submit`].
 struct IrSubmitPrep {
     topo_dirty: bool,
@@ -736,7 +726,6 @@ struct IrSubmitPrep {
     had_replay: bool,
     deposit_resolutions: std::collections::HashMap<u32, crate::task_graph::ResolvedDeposit>,
     deposit_claims: std::collections::HashMap<u32, Option<DepositClaim>>,
-    host_sink_slots: Vec<(u32, usize)>,
 }
 
 /// Topology-derived submit inputs reused while the scheme remains structurally clean.
@@ -1959,10 +1948,7 @@ impl Scheme {
     }
 
     /// Record a device-to-host copy into a ledger-tracked sink parcel.
-    pub(crate) fn register_host_sink(&mut self, source: &Parcel, depth: usize) -> Result<HostSink, GoldyError> {
-        if depth == 0 {
-            return Err(GoldyError::Validation("host sink depth must be at least 1".into()));
-        }
+    pub(crate) fn register_host_sink(&mut self, source: &Parcel) -> Result<HostSink, GoldyError> {
         if !source.is_homed_on(&self.ctx) {
             return Err(GoldyError::Backend(anyhow::anyhow!(
                 "host sink source belongs to a different context"
@@ -1981,52 +1967,28 @@ impl Scheme {
             )));
         }
 
-        let mut slots = Vec::with_capacity(depth);
-        {
+        let handle = {
             let runtime = self.ctx.runtime();
             let mut backend = runtime.inner.backend.lock().unwrap();
-            for _ in 0..depth {
-                match backend.alloc_readback_buffer(runtime.inner.handle, byte_size) {
-                    Ok(handle) => {
-                        let stamp = Arc::new(crate::parcel::ParcelStamp::new(Arc::downgrade(&runtime.inner)));
-                        slots.push(crate::exchange::HostSinkSlot { handle, stamp });
-                    }
-                    Err(e) => {
-                        for prior in &slots {
-                            backend.free_readback_buffer(prior.handle);
-                        }
-                        drop(backend);
-                        return Err(self.ctx.classify(e));
-                    }
-                }
-            }
-        }
-
-        let sink_index = u32::try_from(self.desc.host_sinks.len()).expect("host sink index overflow");
-        let sink_resource = if depth == 1 {
-            ResourceId::Buffer(slots[0].handle)
-        } else {
-            let slot_id = HOST_SINK_DEPOSIT_ID_BASE
-                .checked_add(sink_index)
-                .expect("host sink slot id overflow");
-            ResourceId::Deposit(slot_id)
+            backend
+                .alloc_readback_buffer(runtime.inner.handle, byte_size)
+                .map_err(|e| self.ctx.classify(e))?
         };
+        let stamp = Arc::new(crate::parcel::ParcelStamp::new(Arc::downgrade(
+            &self.ctx.runtime().inner,
+        )));
+        let inner = Arc::new(HostSinkInner {
+            scheme_id: self.scheme_id,
+            ctx: self.ctx.clone(),
+            handle,
+            byte_size,
+            stamp: Arc::clone(&stamp),
+        });
+        let sink_resource = ResourceId::Buffer(handle);
 
         self.mark_structure_dirty();
         self.desc.register_parcel_stamp(source);
-        if depth == 1 {
-            self.desc
-                .register_stamp_parts(sink_resource, Arc::clone(&slots[0].stamp));
-        }
-
-        let inner = Arc::new(HostSinkInner {
-            scheme_id: self.scheme_id,
-            sink_index,
-            ctx: self.ctx.clone(),
-            byte_size,
-            slots,
-            next_cursor: std::sync::atomic::AtomicUsize::new(0),
-        });
+        self.desc.register_stamp_parts(sink_resource, stamp);
         self.desc.ir.nodes.push(TaskNode {
             group: None,
             label: "host_sink".into(),
@@ -3051,7 +3013,6 @@ impl Scheme {
             had_replay: self.submit_state.has_cb_replay(),
             deposit_resolutions: HashMap::new(),
             deposit_claims: HashMap::new(),
-            host_sink_slots: Vec::new(),
         })
     }
 
@@ -3126,23 +3087,6 @@ impl Scheme {
     fn claim_deposits_into(&mut self, prep: &mut IrSubmitPrep) -> Result<(), GoldyError> {
         let referenced = self.ensure_submit_static().deposit_ids.clone();
         for id in referenced {
-            if let Some(sink_index) = id.checked_sub(HOST_SINK_DEPOSIT_ID_BASE) {
-                let sink = self.desc.host_sinks.get(sink_index as usize).ok_or_else(|| {
-                    GoldyError::Backend(anyhow::anyhow!("submit: IR references unknown HostSink({sink_index})"))
-                })?;
-                let slot_idx = sink.select_slot_for_submit(&self.ctx)?;
-                let handle = sink.slots[slot_idx].handle;
-                prep.deposit_resolutions.insert(
-                    id,
-                    crate::task_graph::ResolvedDeposit {
-                        parent: handle,
-                        offset: 0,
-                        len: sink.byte_size,
-                    },
-                );
-                prep.host_sink_slots.push((sink_index, slot_idx));
-                continue;
-            }
             let binding =
                 self.desc.deposits.get(id as usize).ok_or_else(|| {
                     GoldyError::Backend(anyhow::anyhow!("submit: IR references unknown Deposit({id})"))
@@ -3169,18 +3113,6 @@ impl Scheme {
         prep: &IrSubmitPrep,
     ) {
         self.ctx.advance_high_water_timeline(tv);
-        let ctx_handle = self.ctx.backend_handle();
-        for &(sink_index, slot_idx) in &prep.host_sink_slots {
-            if let Some(sink) = self.desc.host_sinks.get(sink_index as usize) {
-                if let Some(slot) = sink.slots.get(slot_idx) {
-                    slot.stamp
-                        .sync
-                        .lock()
-                        .unwrap()
-                        .record_write(ctx_handle, tv, crate::timeline::WRITE_KINDS_TRANSFER);
-                }
-            }
-        }
         self.dirty = SchemeDirty::Clean;
 
         let structurally_dirty = prep.structurally_dirty;
@@ -3481,13 +3413,7 @@ impl Scheme {
             .into_iter()
             .map(|m| *m.lock().unwrap_or_else(|e| e.into_inner()))
             .collect();
-        let submission = self.finish_submit_frame(
-            tv,
-            surface_frames,
-            claim_generations,
-            present_resolvers,
-            std::mem::take(&mut prep.host_sink_slots),
-        )?;
+        let submission = self.finish_submit_frame(tv, surface_frames, claim_generations, present_resolvers)?;
         Ok(submission)
     }
 
@@ -3535,7 +3461,7 @@ impl Scheme {
         self.teardown_replay_if_disabled(prep.had_replay);
         self.stamp_deposits_and_cpu(tv);
         self.finish_ir_submit_bookkeeping(tv, &part_result, &prep);
-        self.finish_submit(tv, std::mem::take(&mut prep.host_sink_slots))
+        self.finish_submit(tv)
     }
 
     /// Settle high-water, source WAR, and present frames after a mid-submit failure.
@@ -3593,7 +3519,6 @@ impl Scheme {
         present_frames: Vec<Mutex<Option<crate::surface::Frame>>>,
         claim_generations: Vec<u64>,
         present_resolvers: Vec<Mutex<Option<PromiseResolver>>>,
-        host_sink_slots: Vec<(u32, usize)>,
     ) -> Result<Submission, GoldyError> {
         // Resolve source WAR from the known copy/present-partition timeline immediately.
         // Claim consumption waits for presentation independently; it must not gate source reuse.
@@ -3624,13 +3549,7 @@ impl Scheme {
             present_claims.push(Mutex::new(claim));
         }
 
-        self.finish_submit(
-            tv_dispatch,
-            present_claims,
-            claim_bindings,
-            claim_generations,
-            host_sink_slots,
-        )
+        self.finish_submit(tv_dispatch, present_claims, claim_bindings, claim_generations)
     }
 
     fn finish_submit(
@@ -3639,7 +3558,6 @@ impl Scheme {
         #[cfg(feature = "graphics")] present_claims: Vec<Mutex<Option<Box<dyn crate::exchange::ClaimImpl>>>>,
         #[cfg(feature = "graphics")] claim_bindings: Vec<u32>,
         #[cfg(feature = "graphics")] claim_generations: Vec<u64>,
-        host_sink_slots: Vec<(u32, usize)>,
     ) -> Result<Submission, GoldyError> {
         Ok(Submission {
             handle: SubmissionHandle {
@@ -3655,7 +3573,6 @@ impl Scheme {
             claim_bindings,
             #[cfg(feature = "graphics")]
             claim_generations,
-            host_sink_slots,
         })
     }
 
@@ -6226,70 +6143,6 @@ void cs_main(DirectSpatial<float4> dst, ThreadId id) {
         drop(scheme);
         let (_, frees_after) = mock_readback_counts(&device);
         assert_eq!(frees_after - frees_before, 1);
-    }
-
-    #[test]
-    fn double_buffered_host_sink_pipelines_live_view_and_supports_try_take() {
-        let device = mock_runtime();
-        let ctx = device.create_context().unwrap();
-        let source = device
-            .acquire_buffer_with_data_and_flags(
-                &[10u32, 20, 30, 40],
-                BufferKind::Scattered,
-                crate::types::BufferFlags::COPY_DST,
-            )
-            .expect("alloc source");
-        let (allocs_before, frees_before) = mock_readback_counts(&device);
-
-        let mem = MemoryExchange::new(&ctx);
-        let mut scheme = Scheme::new(&ctx);
-        let deposit = mem
-            .bind_deposit(
-                &mut scheme,
-                crate::DepositTarget::Buffer {
-                    destination: source.whole(),
-                    dst_offset: 0,
-                    capacity: 16,
-                },
-            )
-            .expect("bind deposit");
-        let sink = mem
-            .bind_host_sink_with_depth(&mut scheme, source.whole(), 2)
-            .expect("bind double-buffered host sink");
-        assert_eq!(sink.depth(), 2);
-        let (allocs_after, _) = mock_readback_counts(&device);
-        assert_eq!(allocs_after - allocs_before, 2);
-
-        (&deposit << &[1u32, 2, 3, 4][..]).expect("stage frame 0");
-        let mut sub0 = scheme.submit().expect("submit frame 0");
-        let mut pending0 = &mut sub0 >> &sink;
-        assert!(pending0.is_ready(), "mock submission settles synchronously");
-        let view0 = pending0
-            .try_take::<u32>()
-            .expect("try_take frame 0")
-            .expect("ready view");
-        assert_eq!(&*view0, &[1, 2, 3, 4]);
-
-        // While view0 is still live, frame 1 rotates to slot 1 instead of stalling or failing.
-        (&deposit << &[5u32, 6, 7, 8][..]).expect("stage frame 1");
-        let mut sub1 = scheme.submit().expect("submit frame 1 while view0 lives");
-        let view1 = (&mut sub1 >> &sink).take::<u32>().expect("take frame 1");
-        assert_eq!(&*view0, &[1, 2, 3, 4], "slot 0 contents stay intact");
-        assert_eq!(&*view1, &[5, 6, 7, 8], "slot 1 holds frame 1 contents");
-
-        // With both slots claimed simultaneously, a third submit is gated cleanly.
-        (&deposit << &[9u32, 10, 11, 12][..]).expect("stage frame 2");
-        let err = scheme
-            .submit()
-            .expect_err("all slots holding live views must gate overwrite");
-        assert!(err.to_string().contains("host view is live"), "{err}");
-
-        drop(view0);
-        drop(view1);
-        drop(sink);
-        drop(scheme);
-        let (_, frees_after) = mock_readback_counts(&device);
-        assert_eq!(frees_after - frees_before, 2);
     }
 
     #[test]

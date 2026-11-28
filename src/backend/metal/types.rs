@@ -699,11 +699,6 @@ pub(crate) struct MetalSubmissionContext {
 /// Retained graph IR plus bindless slots baked at record time.
 pub(crate) struct MetalRetainedGraph {
     pub commands: std::sync::Arc<[super::super::GraphCommand]>,
-    /// Flat compute slice when the graph contains zero render passes and zero
-    /// staging-belt/texture uploads, enabling fast lock-light replay.
-    pub pure_compute: Option<std::sync::Arc<[crate::backend::GpuCommand]>>,
-    /// Cached `FrameTableStaging` payload when `persistent_row` is `None`.
-    pub staging_data: Option<std::sync::Arc<[u32]>>,
     /// Dedicated persistent row (`8..520`) in the UMA shared frame table, if allocated.
     pub persistent_row: Option<u32>,
     /// Each slot `commands` binds, once.

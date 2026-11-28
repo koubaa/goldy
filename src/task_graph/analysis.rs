@@ -1646,7 +1646,7 @@ pub(crate) fn partition_waves_have_upload_slots(ir: &GraphIR, waves: &[Wave]) ->
             ir.nodes[ni]
                 .bindings
                 .iter()
-                .any(|b| matches!(b.resource, ResourceId::Deposit(_)) && !b.access.writes())
+                .any(|b| matches!(b.resource, ResourceId::Deposit(_)))
         })
     })
 }
