@@ -3988,6 +3988,7 @@ impl GpuBackend for CudaBackend {
         for ctx in contexts {
             let _ = destroy_context_mut(self, ctx);
         }
+        self.slang_compiler.flush_disk_cache();
         if let Some(mut gpu) = self.devices.remove(&device) {
             let _ = gpu.submission_worker.flush();
             let _ = gpu.alloc_stream.synchronize();

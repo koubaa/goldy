@@ -4303,6 +4303,9 @@ impl GpuBackend for WebGpuBackend {
                 self.destroy_surface(handle);
             }
         }
+        if let Some(slang) = self.slang_compiler.as_ref() {
+            slang.flush_disk_cache();
+        }
         if let Some(gpu) = self.devices.remove(&device) {
             if let (Some(cache), Some(path)) = (gpu.pipeline_cache.as_ref(), gpu.pipeline_cache_path.as_ref()) {
                 write_wgpu_pipeline_cache(path, cache);
