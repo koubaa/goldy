@@ -476,6 +476,14 @@ impl SlangCompiler {
         })
     }
 
+    /// Persist any newly compiled shader bytecode entries to disk immediately.
+    pub(crate) fn flush_disk_cache(&self) {
+        self.shader_disk_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .flush_to_disk_best_effort();
+    }
+
     /// Compile with reflection data.
     ///
     /// Returns both the compiled shader and reflection information about

@@ -50,7 +50,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 /// Internal compile marker for a kernel whose dispatch boundaries are observable
 /// floating-point rounding points.
-pub(crate) const PRECISE_MATH_DEFINE: &str = "_GOLDY_PRECISE_MATH";
+pub(crate) use goldy_shader_ir::PRECISE_MATH_DEFINE;
 
 /// The compile inputs a [`ShaderModule`] was built from.
 ///

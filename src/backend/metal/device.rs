@@ -110,6 +110,12 @@ pub(super) fn adapter_capabilities(
         caps.ray_tracing_pipelines = false;
         caps.mesh_shaders = facts.mesh_shaders();
         caps.amplification_shaders = facts.mesh_shaders();
+        // Apple-family GPUs execute compute workgroups in fixed 32-lane simdgroups.
+        // Expose `subgroup_width = Some(32)` whenever SIMD-scoped permute/reduction
+        // intrinsics (`simd_shuffle`, `simd_sum`) are supported by the GPU family.
+        if facts.apple_family && (device.supports_family(mtl::MTLGPUFamily::Apple6) || facts.mac2_family) {
+            caps.subgroup_width = Some(32);
+        }
     }
     caps
 }

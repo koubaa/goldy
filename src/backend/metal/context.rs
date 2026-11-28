@@ -117,6 +117,7 @@ pub(super) fn destroy(state: &mut MetalState, ctx: ContextHandle) {
 }
 
 pub(super) struct MetalContextDestroyWork {
+    ctx: ContextHandle,
     sc: super::types::MetalSubmissionContext,
     ld: super::types::SharedLogicalDevice,
 }
@@ -142,17 +143,21 @@ pub(super) fn detach_for_destroy(state: &mut MetalState, ctx: ContextHandle) -> 
     let sc = sc_mutex.into_inner().expect("context Mutex poisoned");
     let device = sc.device;
     let ld = state.devices.get(&device)?.clone();
-    Some(MetalContextDestroyWork { sc, ld })
+    Some(MetalContextDestroyWork { ctx, sc, ld })
 }
 
 fn finish_destroy(work: Box<MetalContextDestroyWork>) {
-    let MetalContextDestroyWork { mut sc, ld } = *work;
+    let MetalContextDestroyWork { ctx, mut sc, ld } = *work;
     let device = sc.device;
 
     let mut persistent_rows_to_free = Vec::new();
     {
         let mut registry = ld.descriptors.lock().unwrap();
         for (_, graph) in sc.retained_graphs.drain() {
+            let last_seq = graph.last_submitted_seq.load(Ordering::Relaxed);
+            if last_seq > 0 {
+                registry.record_slot_usage(ctx, last_seq, graph.used_slots.iter().copied());
+            }
             registry.unpin_retained_slots(graph.used_slots.iter().copied());
             if let Some(row) = graph.persistent_row {
                 persistent_rows_to_free.push(row);

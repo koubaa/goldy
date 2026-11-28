@@ -940,6 +940,24 @@ fn lower_stmt(
                             },
                         ])
                     }
+                    Collective::LaneGroupSum { group, n, val, scratch } => {
+                        env.insert(dest_name.clone(), "float".into());
+                        Ok(vec![
+                            Stmt::Let {
+                                name: dest_name.clone(),
+                                mutable: true,
+                                ty: Some("float".into()),
+                                init: val,
+                            },
+                            Stmt::LaneGroupSum {
+                                group,
+                                n,
+                                val: Expr::Var(dest_name.clone()),
+                                scratch,
+                                dest: Expr::Var(dest_name),
+                            },
+                        ])
+                    }
                     Collective::Softmax { .. } => Err(Error::new(
                         init.expr.span(),
                         "gpu::workgroup_softmax_in_place is a statement, not a value",
@@ -1070,9 +1088,9 @@ fn lower_stmt(
                                 count,
                                 scratch,
                             }]),
-                            Collective::Reduce { .. } => Err(Error::new(
+                            Collective::Reduce { .. } | Collective::LaneGroupSum { .. } => Err(Error::new(
                                 other.span(),
-                                "gpu::workgroup_sum/workgroup_max must be used as a `let` or assignment",
+                                "gpu::workgroup_sum/workgroup_max/lane_group_sum must be used as a `let` or assignment",
                             )),
                         };
                     }
@@ -1107,6 +1125,12 @@ enum Collective {
         val: Expr,
         scratch: String,
     },
+    LaneGroupSum {
+        group: u32,
+        n: u32,
+        val: Expr,
+        scratch: String,
+    },
     Softmax {
         n: u32,
         buf: String,
@@ -1120,6 +1144,13 @@ fn lower_collective_assign(dest: Expr, collective: Collective, span: proc_macro2
     match collective {
         Collective::Reduce { op, n, val, scratch } => Ok(Stmt::WorkgroupReduce {
             op,
+            n,
+            val,
+            scratch,
+            dest,
+        }),
+        Collective::LaneGroupSum { group, n, val, scratch } => Ok(Stmt::LaneGroupSum {
+            group,
             n,
             val,
             scratch,
@@ -1205,6 +1236,37 @@ fn require_tensor_method(
     ))
 }
 
+fn path_const_pair(path: &syn::Path, wg_x: u32) -> Result<(u32, u32), Error> {
+    let last = path.segments.last().unwrap();
+    let span = last.span();
+    let parse_int = |arg: &GenericArgument| -> Result<u32, Error> {
+        match arg {
+            GenericArgument::Const(SynExpr::Lit(ExprLit { lit: Lit::Int(i), .. })) => Ok(i.base10_parse()?),
+            other => Err(Error::new(
+                other.span(),
+                "lane_group_sum const arguments must be integer literals",
+            )),
+        }
+    };
+    let (group, n) = match &last.arguments {
+        PathArguments::AngleBracketed(ab) if ab.args.len() == 1 => (parse_int(&ab.args[0])?, wg_x),
+        PathArguments::AngleBracketed(ab) if ab.args.len() == 2 => (parse_int(&ab.args[0])?, parse_int(&ab.args[1])?),
+        _ => {
+            return Err(Error::new(
+                span,
+                "gpu::lane_group_sum takes `::<G, N>` (or `::<G>` with a fixed workgroup_size.x)",
+            ))
+        }
+    };
+    if group < 2 || !group.is_power_of_two() {
+        return Err(Error::new(span, "lane_group_sum G must be a power of two >= 2"));
+    }
+    if n == 0 || !n.is_multiple_of(group) {
+        return Err(Error::new(span, "lane_group_sum N must be a non-zero multiple of G"));
+    }
+    Ok((group, n))
+}
+
 fn try_parse_collective(
     expr: &SynExpr,
     builtins: &mut BuiltinMask,
@@ -1219,6 +1281,22 @@ fn try_parse_collective(
     };
     let segs: Vec<String> = p.path.segments.iter().map(|s| s.ident.to_string()).collect();
     let segs_str: Vec<&str> = segs.iter().map(String::as_str).collect();
+    if matches!(
+        segs_str.as_slice(),
+        ["lane_group_sum"] | ["gpu", "lane_group_sum"] | ["goldy", "gpu", "lane_group_sum"]
+    ) {
+        builtins.local_id = true;
+        let (group, n) = path_const_pair(&p.path, wg_x)?;
+        if args.len() != 2 {
+            return Err(Error::new(expr.span(), "gpu::lane_group_sum::<G, N>(val, scratch)"));
+        }
+        return Ok(Some(Collective::LaneGroupSum {
+            group,
+            n,
+            val: lower_expr(&args[0], builtins, env)?,
+            scratch: ident_from_expr(&args[1], "lane_group_sum scratch")?,
+        }));
+    }
     let kind = match segs_str.as_slice() {
         ["workgroup_sum"] | ["gpu", "workgroup_sum"] | ["goldy", "gpu", "workgroup_sum"] => {
             Some(WorkgroupReduceOp::Sum)
@@ -1421,9 +1499,12 @@ fn lower_call(
             | ["goldy", "gpu", "workgroup_sum"]
             | ["workgroup_max"]
             | ["gpu", "workgroup_max"]
-            | ["goldy", "gpu", "workgroup_max"] => return Err(Error::new(
+            | ["goldy", "gpu", "workgroup_max"]
+            | ["lane_group_sum"]
+            | ["gpu", "lane_group_sum"]
+            | ["goldy", "gpu", "lane_group_sum"] => return Err(Error::new(
                 path.span(),
-                "gpu::workgroup_sum/workgroup_max must be used as a `let` or assignment, not nested in an expression",
+                "gpu::workgroup_sum/workgroup_max/lane_group_sum must be used as a `let` or assignment, not nested in an expression",
             )),
             ["workgroup_softmax_in_place"]
             | ["gpu", "workgroup_softmax_in_place"]

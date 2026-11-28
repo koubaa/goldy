@@ -375,6 +375,16 @@ pub mod gpu {
         unimplemented!("gpu::workgroup_max is only valid inside #[goldy::compute] bodies")
     }
 
+    /// Sum `val` within each contiguous `G`-lane slice (`local_id.x / G`) of an `[N, 1, 1]`
+    /// workgroup, delivering the slice sum on lane `0` of each slice.
+    ///
+    /// `G` must be a power of two (`>= 2`) and `N` a multiple of `G`. Convergent.
+    /// Devices whose fixed [`subgroup_width`](crate::RuntimeCapabilities::subgroup_width)
+    /// holds whole `G`-lane slices exchange in registers without workgroup memory or barriers.
+    pub fn lane_group_sum<const G: usize, const N: usize>(_val: f32, _scratch: &mut [f32; N]) -> f32 {
+        unimplemented!("gpu::lane_group_sum is only valid inside #[goldy::compute] bodies")
+    }
+
     /// In-place softmax over `buf[base .. base+count)`.
     ///
     /// Unused lanes contribute identity (`-1e30` for max, `0` for the exp-sum).

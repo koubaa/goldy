@@ -629,6 +629,7 @@ impl GpuBackend for Dx12Backend {
         for ctx in ctxs {
             crate::backend::destroy_context_mut(self, ctx);
         }
+        self.state.slang_compiler.flush_disk_cache();
         self.destroy_device_inner(device_handle);
     }
 
