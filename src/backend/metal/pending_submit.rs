@@ -89,11 +89,12 @@ fn track_in_flight_cb(
     sc_arc: &SharedMetalSubmissionContext,
     signal_value: TimelineValue,
     command_buffer: &mtl::CommandBuffer,
-) {
+) -> Arc<crate::context::GpuTimingAccumulator> {
     let mut sc = sc_arc.lock().unwrap();
     sc.in_flight_command_buffers
         .push_back((signal_value, command_buffer.to_owned()));
     super::drain_completed_cbs(&mut sc);
+    Arc::clone(&sc.gpu_timing)
 }
 
 fn untrack_in_flight_cb(sc_arc: &SharedMetalSubmissionContext, signal_value: TimelineValue) {
@@ -113,6 +114,7 @@ struct MetalCommitPendingSubmit {
     signal_value: TimelineValue,
     timeline_event: mtl::SharedEvent,
     waiter: TimelineWaiter,
+    gpu_timing: Option<Arc<crate::context::GpuTimingAccumulator>>,
     host_sidecar: MetalHostSidecar,
     log_kind: &'static str,
     api_log_commit: bool,
@@ -134,6 +136,7 @@ impl PendingSubmit for MetalCommitPendingSubmit {
             }
             let signal_value = self.signal_value;
             let waiter = self.waiter.clone();
+            let gpu_timing = self.gpu_timing;
             let log_kind = self.log_kind;
             let commit_instant = self.compute_commit_instant;
             let handler = ConcreteBlock::new(move |cb: &mtl::CommandBufferRef| {
@@ -144,26 +147,28 @@ impl PendingSubmit for MetalCommitPendingSubmit {
                         "GPU command buffer ({log_kind}, timeline={signal_value}) finished with status={status:?}: {description}"
                     );
                 }
-                if let Some(start) = commit_instant {
-                    let cpu_lifetime = start.elapsed();
+                let need_gpu_times =
+                    gpu_timing.is_some() || commit_instant.is_some() || crate::gpu_profiler::gpu_profile_enabled();
+                if need_gpu_times {
                     let (gpu_start, gpu_end): (f64, f64) = unsafe {
                         (
                             msg_send![cb, GPUStartTime],
                             msg_send![cb, GPUEndTime],
                         )
                     };
+                    if let Some(ref timing) = gpu_timing {
+                        timing.record_interval_secs(gpu_start, gpu_end);
+                    }
                     let gpu_ms = (gpu_end - gpu_start) * 1000.0;
-                    tracing::debug!(
-                        "[mtl.cb_done] kind={log_kind} signal_value={signal_value} commit_to_complete={cpu_lifetime:?} gpu_exec={gpu_ms:.3}ms"
-                    );
+                    if let Some(start) = commit_instant {
+                        let cpu_lifetime = start.elapsed();
+                        tracing::debug!(
+                            "[mtl.cb_done] kind={log_kind} signal_value={signal_value} commit_to_complete={cpu_lifetime:?} gpu_exec={gpu_ms:.3}ms"
+                        );
+                    }
                     if crate::gpu_profiler::gpu_profile_enabled() {
                         crate::gpu_profiler::log_cb_timing("metal", signal_value, gpu_ms);
                     }
-                } else if crate::gpu_profiler::gpu_profile_enabled() {
-                    let gpu_start: f64 = unsafe { msg_send![cb, GPUStartTime] };
-                    let gpu_end: f64 = unsafe { msg_send![cb, GPUEndTime] };
-                    let ms = (gpu_end - gpu_start) * 1000.0;
-                    crate::gpu_profiler::log_cb_timing("metal", signal_value, ms);
                 }
                 waiter.signal(signal_value);
             })
@@ -198,9 +203,9 @@ pub(super) fn enqueue_metal_commit(
     compute_commit_instant: Option<Instant>,
 ) -> Result<()> {
     ld.submission_worker.check_error()?;
-    if let Some(ref sc_arc) = sc_arc {
-        track_in_flight_cb(sc_arc, signal_value, &command_buffer);
-    }
+    let gpu_timing = sc_arc
+        .as_ref()
+        .map(|sc| track_in_flight_cb(sc, signal_value, &command_buffer));
     // A commit with no host-side wait or write cannot block, so with nothing queued
     // ahead of it the caller commits it and the GPU starts without a thread handoff.
     let inline = host_sidecar.host_observed.is_empty()
@@ -212,6 +217,7 @@ pub(super) fn enqueue_metal_commit(
         signal_value,
         timeline_event,
         waiter,
+        gpu_timing,
         host_sidecar,
         log_kind,
         api_log_commit,
@@ -239,6 +245,7 @@ struct MetalPresentPendingSubmit {
     signal_value: TimelineValue,
     timeline_event: mtl::SharedEvent,
     waiter: TimelineWaiter,
+    gpu_timing: Arc<crate::context::GpuTimingAccumulator>,
     surface: SurfaceHandle,
     drawable_ptr: usize,
     return_image: Option<u32>,
@@ -263,7 +270,11 @@ impl PendingSubmit for MetalPresentPendingSubmit {
             let signal_queue_present = std::sync::Arc::clone(&self.signal_queue_present);
             let return_pending = std::sync::Arc::clone(&self.return_pending);
             let waiter = self.waiter.clone();
-            let handler = ConcreteBlock::new(move |_cb: &mtl::CommandBufferRef| {
+            let gpu_timing = self.gpu_timing;
+            let handler = ConcreteBlock::new(move |cb: &mtl::CommandBufferRef| {
+                let (gpu_start, gpu_end): (f64, f64) =
+                    unsafe { (msg_send![cb, GPUStartTime], msg_send![cb, GPUEndTime]) };
+                gpu_timing.record_interval_secs(gpu_start, gpu_end);
                 waiter.signal(signal_value);
                 if let Some(idx) = return_image {
                     signal_queue_present.push(crate::signal::Signal::SwapchainReturned { image_index: idx });
@@ -308,7 +319,7 @@ pub(super) fn enqueue_metal_present(
 ) -> Result<()> {
     ld.timeline_scheduled_max.fetch_max(signal_value, Ordering::Relaxed);
     ld.submission_worker.check_error()?;
-    track_in_flight_cb(&sc_arc, signal_value, &command_buffer);
+    let gpu_timing = track_in_flight_cb(&sc_arc, signal_value, &command_buffer);
     match ld.submission_worker.enqueue(
         signal_value,
         Box::new(MetalPresentPendingSubmit {
@@ -317,6 +328,7 @@ pub(super) fn enqueue_metal_present(
             signal_value,
             timeline_event,
             waiter,
+            gpu_timing,
             surface,
             drawable_ptr,
             return_image,

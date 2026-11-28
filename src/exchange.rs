@@ -7,10 +7,24 @@
 //! - Surface present: [`Transaction::claim`] → erased [`Claim`] → [`Claim::consume`] / discard,
 //!   or `(&mut submission >> &transaction).take()` for the common consume path
 //! - Host reads of parcels: `(&mut submission >> &parcel).take::<T>()` ([`crate::HostView`])
+//! - Scheme-recorded host sinks: [`MemoryExchange::bind_host_sink`] records the device-to-host
+//!   copy in the scheme; `(&mut submission >> &sink).take::<T>()` waits for `submission` and
+//!   borrows the populated staging without issuing a second copy submission
 //! - Memory deposit: [`DepositTransaction::write`] (or `(&deposit << &data)?`) prepares an
 //!   occurrence for this submission; submit claims it internally and graph execution consumes
 //!   it at the copy dispatch. Recording ([`MemoryExchange::bind_deposit`]) survives across
 //!   submissions; `<<` does not.
+//!
+//! ## Pipelining uploads and readbacks
+//!
+//! - **Uploads:** A single [`DepositTransaction`] automatically checks out a settled staging
+//!   backing (or allocates another while earlier submissions remain in flight) from the
+//!   context's `DepositExchangePool`. Bound in-flight depth with [`crate::FrameOrchestrator`]
+//!   instead of creating manual client-side deposit rings.
+//! - **Non-blocking readbacks:** Hold the [`Submission`] receipt across frames, check
+//!   [`Submission::is_settled`], and select `(&mut submission >> &parcel).take::<T>()?` only
+//!   after it settles, dropping the [`crate::HostView`] immediately so later GPU writes never
+//!   collide with a live host claim.
 
 use crate::backend::BufferHandle;
 use crate::buffer::StructuredBufferElement;
@@ -361,7 +375,8 @@ impl Shr<&Transaction> for &mut Submission {
     }
 }
 
-/// CPU→GPU memory exchange: deposits (upload from merchant-owned host memory).
+/// Host↔GPU memory exchange: CPU→GPU deposits ([`Self::bind_deposit`]) and
+/// scheme-recorded GPU→CPU host sinks ([`Self::bind_host_sink`]).
 #[derive(Clone)]
 pub struct MemoryExchange {
     ctx: Context,
@@ -379,6 +394,11 @@ impl MemoryExchange {
     /// [`DepositTransaction::write`] or `(&deposit << &data)?` before [`Scheme::submit`];
     /// submit claims the occurrence internally and graph execution consumes it at the
     /// deposit copy dispatch.
+    ///
+    /// One `DepositTransaction` supports pipelined submissions directly: the context's
+    /// `DepositExchangePool` reuses settled staging backings and allocates additional
+    /// backings when earlier submissions are still in flight (bounded when paired with
+    /// [`crate::FrameOrchestrator`]), while retained partitions cache per-backing slots.
     pub fn bind_deposit(
         &self,
         scheme: &mut Scheme,
@@ -394,6 +414,14 @@ impl MemoryExchange {
     /// `source` according to normal graph and ledger ordering. Each successful
     /// submission therefore includes the copy; claiming the sink only waits for
     /// that submission and reads the already-populated host staging.
+    ///
+    /// Unlike [`SurfaceExchange::new_with_depth`], `HostSink` is intentionally
+    /// single-slot: it serves sequential consumers that read and drop the
+    /// [`crate::HostView`] before the next submission writes the sink (or fire
+    /// intermediate submissions without claiming the sink, ordered on the GPU
+    /// timeline). For N-frame-behind non-blocking feedback, retain the
+    /// [`Submission`], poll [`Submission::is_settled`], and withdraw only once
+    /// settled.
     pub fn bind_host_sink(&self, scheme: &mut Scheme, source: &Parcel) -> Result<HostSink, GoldyError> {
         if !std::sync::Arc::ptr_eq(&self.ctx.inner, &scheme.context().inner) {
             return Err(GoldyError::Validation(

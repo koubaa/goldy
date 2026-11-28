@@ -12,6 +12,18 @@ There is churn happening now, it is important to keep certain architectural prin
   `Transaction` / withdraw or deposit transaction; each submission may produce a
   linear claim for externally settled handoffs (present, withdraw). Deposits
   settle inside graph execution and do not publish claims.
+- Frame pipelining and non-blocking I/O compose existing primitives rather than
+  adding multi-slot or `try_take` variants on host claims:
+  - A single `DepositTransaction` (`MemoryExchange::bind_deposit`) automatically
+    rotates physical staging backings in `DepositExchangePool` across in-flight
+    submissions; bound queue depth with `FrameOrchestrator` instead of building
+    client-side deposit rings.
+  - Non-blocking / N-frame-behind readback holds the `Submission` across frames,
+    polls `submission.is_settled()`, and selects `(&mut submission >> &parcel).take::<T>()?`
+    only once settled, dropping `HostView` before the next write.
+  - `HostSink` (`MemoryExchange::bind_host_sink`) is intentionally single-slot
+    for graph-recorded sequential readbacks where the consumer drops `HostView`
+    before the next submission writes the sink.
 - `Runtime` is the public machine agent and warehouse owner (retained parcels,
   shaders, pipelines, capabilities). `Context` is a submission timeline with
   transient/deposit pools; `Context::runtime()` returns the shared root. Backend

@@ -92,6 +92,7 @@ pub(super) fn create(state: &mut MetalState, device: DeviceHandle) -> Result<Con
             device,
             timeline_event,
             timeline_waiter,
+            gpu_timing: Arc::default(),
             host_wait_estimate_ns: Arc::default(),
             signal_queue,
             last_submitted_seq: 0,
@@ -148,11 +149,18 @@ fn finish_destroy(work: Box<MetalContextDestroyWork>) {
     let MetalContextDestroyWork { mut sc, ld } = *work;
     let device = sc.device;
 
+    let mut persistent_rows_to_free = Vec::new();
     {
         let mut registry = ld.descriptors.lock().unwrap();
         for (_, graph) in sc.retained_graphs.drain() {
             registry.unpin_retained_slots(graph.used_slots.iter().copied());
+            if let Some(row) = graph.persistent_row {
+                persistent_rows_to_free.push(row);
+            }
         }
+    }
+    for row in persistent_rows_to_free {
+        super::frame_table::free_persistent_row_for_device(&ld, row);
     }
 
     sc.retained_graphs.clear();
