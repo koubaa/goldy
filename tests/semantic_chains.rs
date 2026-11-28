@@ -508,10 +508,17 @@ fn twin_case(
         let (fused, unfused) = (&read[0], &read[1]);
         for (v, (f, u)) in fused.iter().zip(unfused).enumerate() {
             for (i, (&f, &u)) in f.iter().zip(u).enumerate() {
-                let what = || format!("frame {frame}: value {v} element {i}: unfused {u:?}, fused {f:?}");
+                let what = || {
+                    format!(
+                        "frame {frame}: value {v} element {i}: unfused {u:?} ({:#010x}), fused {f:?} ({:#010x})",
+                        u.to_bits(),
+                        f.to_bits()
+                    )
+                };
                 if exact {
-                    // Vulkan leaves a zero's sign open without `SignedZeroInfNanPreserve`.
-                    let same = f.to_bits() == u.to_bits() || (f == 0.0 && u == 0.0);
+                    // Vulkan leaves the sign of a zero and the bits of a NaN open without
+                    // `SignedZeroInfNanPreserve`.
+                    let same = f.to_bits() == u.to_bits() || f == u || (f.is_nan() && u.is_nan());
                     prop_assert!(same, "{}", what());
                     continue;
                 }

@@ -74,11 +74,12 @@ Goldy marks the roundings a fused kernel must keep (`NoContraction`, `precise`,
 `__fadd_rn`), but WGSL has no such marking and wgpu builds Metal libraries with fast
 math. `Relaxed` fuses on every device.
 
-Byte equivalence stops at the sign of a zero result. Kernels do not declare SPIR-V's
-`SignedZeroInfNanPreserve`, so a Vulkan compiler may fold `0.0 + x` into `x`, and a
-fused loop whose trip count is a constant exposes that fold where a recorded kernel
-reading its length at run time does not: on lavapipe, the mean of a one-element
-`-0.0` row is `0.0` recorded and `-0.0` fused.
+Byte equivalence stops at the sign of a zero result and the bits of a NaN. Kernels do
+not declare SPIR-V's `SignedZeroInfNanPreserve`, so a Vulkan compiler may fold `0.0 + x`
+into `x` or `|a| / |b|` into `|a / b|`, and fusion exposes such folds where separate
+kernels hide them. On lavapipe, the mean of a one-element `-0.0` row is `0.0` recorded
+and `-0.0` fused, a loop of constant trip count having dropped its first add, and `0/0`
+of two absolute values is `-NaN` recorded and `NaN` fused.
 
 ## Signature mapping
 
