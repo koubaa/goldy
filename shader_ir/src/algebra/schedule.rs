@@ -164,8 +164,11 @@ pub struct IndexSource {
     pub add: i64,
     /// Reduce the adjusted integer modulo this positive value before validation.
     pub modulus: Option<u32>,
-    /// When the loaded value is outside the parameter's declared range, stores that
-    /// depend on it write zero instead of the value computed from the clamped index.
+    /// When the loaded value is outside the parameter's declared range, a reduction
+    /// whose terms read storage the parameter addresses yields zero instead of the
+    /// value computed from the clamped index; what reads the reduction computes from
+    /// that zero. A read through the parameter outside any reduction declines the
+    /// kernel.
     pub zero_if_outside: bool,
 }
 
@@ -797,6 +800,7 @@ impl Prepared {
             output: String::new(),
             lane_guard: true,
             chains: Vec::new(),
+            masked: Vec::new(),
         };
         self.enter(&mut emit, 0);
         emit
@@ -1279,6 +1283,7 @@ impl Prepared {
                 }
             }
             let loaded = self.load_index_params(k, &sources, &mut work)?;
+            emit.masked = masked(&sources, &loaded);
             let hoisted = self.hoist(k, &mut emit, &mut work)?;
 
             if let Some((lanes, row_elems, exchange)) = lanes {
@@ -1307,7 +1312,7 @@ impl Prepared {
                 decl_dest.extend(part_decls);
                 work.extend(reductions);
             }
-            let values = self.outputs(k, &mut emit, &sources, &loaded)?;
+            let values = self.outputs(k, &mut emit)?;
             let cond = match lanes {
                 Some(_) => bin(BinOp::And, var("valid"), bin(BinOp::Eq, var("lane"), int(0)?)),
                 None => var("valid"),
@@ -1397,13 +1402,19 @@ impl Prepared {
     /// Computes every output of part `k` at element `c{n}` into a local and stores them
     /// all, the stores after every computation. Sequential sibling reductions of the
     /// outputs that span the whole domain share loops.
-    pub(super) fn outputs(
-        &self,
-        k: usize,
-        emit: &mut Emit,
-        sources: &[IndexSource],
-        loaded: &[bool],
-    ) -> Result<Vec<Stmt>, LowerError> {
+    pub(super) fn outputs(&self, k: usize, emit: &mut Emit) -> Result<Vec<Stmt>, LowerError> {
+        for (p, _) in &emit.masked {
+            let sym = Sym::Param(*p);
+            if self.parts[k]
+                .outputs
+                .iter()
+                .any(|&n| reads_outside_reductions(&self.region, &self.bodies[n].1, sym))
+            {
+                return Err(LowerError::IndexSource {
+                    param: self.region.param_name(*p).to_string(),
+                });
+            }
+        }
         let mut values = Vec::new();
         let sequential = self.top_reductions(k, true, |r| {
             matches!(
@@ -1439,7 +1450,6 @@ impl Prepared {
             else {
                 let x = emit.term(term, &mut values)?;
                 values.push(let_float(&name, x));
-                stores.extend(zero_outside(sources, loaded, &name));
                 stores.push(store);
                 continue;
             };
@@ -1456,11 +1466,9 @@ impl Prepared {
                 then_body: guarded,
                 else_body: None,
             });
-            let mut guarded_store = zero_outside(sources, loaded, &name);
-            guarded_store.push(store);
             stores.push(Stmt::If {
                 cond: within,
-                then_body: guarded_store,
+                then_body: vec![store],
                 else_body: None,
             });
         }
@@ -1564,6 +1572,9 @@ pub(super) struct Emit<'a> {
     lane_guard: bool,
     /// Nested lane reductions materialized in workgroup memory for this part.
     chains: Vec<ChainSlot>,
+    /// The [`IndexSource::zero_if_outside`] parameters this part loaded, each with the
+    /// local that says whether its loaded value was in range.
+    pub(super) masked: Vec<(IndexParam, String)>,
 }
 
 /// A lane-ordered product computed once per workgroup into `slot`, then read at `index`.
@@ -1596,6 +1607,27 @@ impl Emit<'_> {
             Some(range) => self.ranges.insert(Sym::Index(v), range),
             None => self.ranges.remove(&Sym::Index(v)),
         };
+    }
+
+    /// Zeroes `name`, the value of reduction `t`, when `t`'s terms read through a
+    /// masked parameter whose loaded value was outside its range. A nested reduction
+    /// is masked where it is computed; what `t` makes of its zero stands.
+    pub(super) fn mask(&self, t: &Term, name: &str, out: &mut Vec<Stmt>) {
+        let Term::Reduce { body, .. } = t else {
+            return;
+        };
+        for (p, inn) in &self.masked {
+            if reads_outside_reductions(self.region, body, Sym::Param(*p)) {
+                out.push(Stmt::If {
+                    cond: Expr::Unary {
+                        op: IrUnaryOp::Not,
+                        expr: Box::new(var(inn)),
+                    },
+                    then_body: vec![assign(name, float(0.0))],
+                    else_body: None,
+                });
+            }
+        }
     }
 
     fn cached(&self, term: &Term) -> Option<String> {
@@ -1723,6 +1755,7 @@ impl Emit<'_> {
                 &result,
                 slot_at(&scratch, bin(BinOp::Sub, var("local"), var("lane"))),
             ));
+            self.mask(&slot.term, &result, &mut body);
             body.push(Stmt::If {
                 cond: bin(BinOp::And, active, bin(BinOp::Eq, var("lane"), int(0)?)),
                 then_body: vec![Stmt::Assign {
@@ -1946,6 +1979,7 @@ impl Emit<'_> {
                     cond: bin(BinOp::Lt, var(&k), int(i64::from(*extent))?),
                     body: stmts,
                 });
+                self.mask(t, &acc, out);
                 if self.depth == 0 {
                     self.cache.push((t.clone(), acc.clone()));
                 }
@@ -2100,6 +2134,7 @@ impl Emit<'_> {
                         &result,
                         slot(scratch, bin(BinOp::Sub, var("local"), var("lane"))),
                     ));
+                    self.mask(t, &result, out);
                     self.cache.push(((*t).clone(), result));
                 }
                 Ok(reduced.len() as u32 * lanes * elements * 4)
@@ -2134,6 +2169,7 @@ impl Emit<'_> {
                 body.push(halve);
                 out.push(levels(body));
                 for (v, (t, _)) in values.into_iter().zip(reduced) {
+                    self.mask(t, &v, out);
                     self.cache.push(((*t).clone(), v));
                 }
                 Ok(0)
@@ -2167,6 +2203,7 @@ impl Emit<'_> {
             body: step,
         });
         for (t, acc) in group.iter().zip(accs) {
+            self.mask(t, &acc, out);
             self.cache.push(((*t).clone(), acc));
         }
         Ok(())
@@ -2297,22 +2334,46 @@ fn element_address(
     })
 }
 
-/// Stores that depend on an out-of-range index parameter write zero.
-/// `loaded[p]` is whether this part read parameter `p`.
-fn zero_outside(sources: &[IndexSource], loaded: &[bool], name: &str) -> Vec<Stmt> {
+/// The [`IndexSource::zero_if_outside`] parameters among those `loaded`, each with its
+/// `in{p}` local.
+pub(super) fn masked(sources: &[IndexSource], loaded: &[bool]) -> Vec<(IndexParam, String)> {
     sources
         .iter()
         .enumerate()
         .filter(|(p, source)| source.zero_if_outside && loaded.get(*p).copied().unwrap_or(false))
-        .map(|(p, _)| Stmt::If {
-            cond: Expr::Unary {
-                op: IrUnaryOp::Not,
-                expr: Box::new(var(&format!("in{p}"))),
-            },
-            then_body: vec![assign(name, float(0.0))],
-            else_body: None,
-        })
+        .map(|(p, _)| (IndexParam(p as u32), format!("in{p}")))
         .collect()
+}
+
+/// Whether `t` reads storage `sym` addresses.
+fn reads_through(region: &Region, t: &Term, sym: Sym) -> bool {
+    match t {
+        Term::Read { value, index } => {
+            index.iter().any(|a| a.mentions(sym))
+                || region
+                    .value(*value)
+                    .and_then(|v| v.storage.as_ref())
+                    .is_some_and(|s| s.offset.mentions(sym))
+        }
+        _ => {
+            let mut any = false;
+            t.for_each_child(&mut |c| any |= reads_through(region, c, sym));
+            any
+        }
+    }
+}
+
+/// Whether `t` reads storage `sym` addresses outside every reduction.
+fn reads_outside_reductions(region: &Region, t: &Term, sym: Sym) -> bool {
+    match t {
+        Term::Reduce { .. } => false,
+        Term::Read { .. } => reads_through(region, t, sym),
+        _ => {
+            let mut any = false;
+            t.for_each_child(&mut |c| any |= reads_outside_reductions(region, c, sym));
+            any
+        }
+    }
 }
 
 pub(super) fn var(name: &str) -> Expr {

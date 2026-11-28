@@ -335,6 +335,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A gathered product past the slabs keeps its epilogue** — a fused kernel whose
+  slab index was past the slab count stored zero for every output of the part, so an
+  epilogue that adds a vector stored zero instead of that vector. The zero now replaces the
+  value of each reduction that reads through the index, and what the kernel computes
+  from that zero is stored, as the unfused kernels compute it. A read through such an
+  index outside every reduction declines the region.
+
 - **BF16 products read views at any offset** — `matmul_bf16_into` passed the weight's
   offset in `u32` words where the kernel counts BF16 elements, so a weight view past
   element 0 read the wrong rows. It also bound `x` and `out` from element 0, and the

@@ -1562,6 +1562,82 @@ fn indexed_gemv_honors_a_weight_offset() {
     assert_one_semantic_region(&scheme, 2);
 }
 
+/// An index past the slabs zeroes the product, and the epilogue still applies to
+/// that zero: the fused output is the bias, as unfused.
+#[test]
+fn an_index_past_the_slabs_zeroes_the_product_before_its_epilogue() {
+    let _gpu = gpu_lock();
+    let device = runtime();
+    let (slabs, rows, k, slot) = (3u32, 20u32, 48u32, 1u32);
+    let init = [
+        Init::F32(
+            TensorShape::from_dims(&[slabs, rows, k]).unwrap(),
+            data(1, slabs * rows * k),
+        ),
+        Init::F32(TensorShape::vector(k), data(2, k)),
+        Init::U32(TensorShape::vector(3), vec![9, 2, 9]),
+        Init::F32(TensorShape::vector(rows), data(3, rows)),
+        Init::F32(TensorShape::vector(rows), vec![0.0; rows as usize]),
+    ];
+    let mut twin = Twin::new(&device, &init, move |rec, t| {
+        rec.matmul_indexed_into("gather", t[0].view(), t[1].view(), t[2].view(), slot, t[4].view())?;
+        let biased = rec.add("bias", t[4].view(), t[3].view())?;
+        Ok((vec![biased], Vec::new()))
+    });
+    twin.frames(2, "in range");
+    for (_, tensors, _) in &twin.runs {
+        tensors[2]
+            .buffer()
+            .write(0, bytemuck::cast_slice(&[9u32, 3, 9]))
+            .expect("rewrite ids");
+    }
+    twin.frames(2, "past the slabs");
+    assert_one_semantic_region(twin.fused(), 2);
+}
+
+/// A gathered product past the slabs is zero where a dense product it feeds reads
+/// it, as unfused.
+#[test]
+fn a_gathered_product_past_the_slabs_feeds_a_dense_product_zeros() {
+    let _gpu = gpu_lock();
+    let device = runtime();
+    let (slabs, rows, k, slot) = (2u32, 24u32, 40u32, 0u32);
+    let init = [
+        Init::F32(
+            TensorShape::from_dims(&[slabs, rows, k]).unwrap(),
+            data(1, slabs * rows * k),
+        ),
+        Init::F32(TensorShape::from_dims(&[k, rows]).unwrap(), data(2, k * rows)),
+        Init::F32(TensorShape::vector(k), data(3, k)),
+        Init::U32(TensorShape::vector(1), vec![1]),
+        Init::F32(TensorShape::vector(rows), vec![0.0; rows as usize]),
+        Init::F32(TensorShape::vector(rows), vec![0.0; rows as usize]),
+        Init::F32(TensorShape::vector(k), vec![0.0; k as usize]),
+    ];
+    let mut twin = Twin::new(&device, &init, move |rec, t| {
+        rec.matmul_indexed_into("up", t[0].view(), t[2].view(), t[3].view(), slot, t[4].view())?;
+        rec.mul_scalar_into("scale", t[4].view(), 0.5, t[5].view())?;
+        rec.matmul_into("down", t[1].view(), t[5].view(), t[6].view())?;
+        Ok((Vec::new(), Vec::new()))
+    });
+    twin.frames(2, "in range");
+    for (_, tensors, _) in &twin.runs {
+        tensors[3]
+            .buffer()
+            .write(0, bytemuck::cast_slice(&[2u32]))
+            .expect("rewrite ids");
+    }
+    twin.frames(2, "past the slabs");
+    for (_, tensors, _) in &twin.runs {
+        tensors[3]
+            .buffer()
+            .write(0, bytemuck::cast_slice(&[0u32]))
+            .expect("rewrite ids");
+    }
+    twin.frames(2, "back in range");
+    assert_one_semantic_region(twin.fused(), 3);
+}
+
 /// A run of slab indices is one contraction. It matches the unfused kernel with the
 /// 64-wide main loop, a row count that is not a multiple of 4, a nonzero first index,
 /// a weight offset, and a narrowed output. Rewriting the index vector replays it.

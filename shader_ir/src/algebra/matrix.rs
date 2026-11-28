@@ -12,8 +12,8 @@ use super::affine::{Affine, IndexVar};
 use super::cost::{self, Estimate};
 use super::graph::Graph;
 use super::schedule::{
-    assign, barrier, bin, cast, coord_name, field, float, int, let_float, let_int, var, IndexSource, LowerError,
-    Lowered, Prepared, Resources, Schedule,
+    assign, barrier, bin, cast, coord_name, field, float, int, let_float, let_int, masked, var, IndexSource,
+    LowerError, Lowered, Prepared, Resources, Schedule,
 };
 use super::term::{BinaryOp, ReduceOp, Term};
 use crate::{BinOp, BuiltinFn, BuiltinMask, Expr, MatrixOp, ShaderKernel, SourceMap, Stmt, MATRIX_TILE};
@@ -150,6 +150,7 @@ fn emit(
         ),
     ];
     prepared.index_params(sources, &mut body)?;
+    emit.masked = masked(sources, &vec![true; sources.len()]);
     // The loop over this lane's elements of a tile.
     let elements_of = |e: &str, inner: Vec<Stmt>| -> Result<Vec<Stmt>, LowerError> {
         let mut inner = inner;
@@ -259,10 +260,10 @@ fn emit(
                 index: Box::new(var(&e)),
             },
         ));
+        emit.mask(&tile.term, &v, &mut values);
         emit.cache.push((tile.term.clone(), v));
     }
-    let loaded = vec![true; sources.len()];
-    values.extend(prepared.outputs(0, &mut emit, sources, &loaded)?);
+    values.extend(prepared.outputs(0, &mut emit)?);
     element.push(Stmt::If {
         cond: bin(
             BinOp::And,
