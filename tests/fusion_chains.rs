@@ -16,8 +16,8 @@
 mod submission;
 
 use goldy::{
-    compute, FpContraction, FusedKernel, FusionError, FusionRejection, Instance, Invocation, RequestAdapterOptions,
-    Runtime, RuntimeDescriptor, Scheme, Tensor, TensorShape,
+    compute, ArithmeticPolicy, FpContraction, FusedKernel, FusionError, FusionRegionStatus, FusionRejection, Instance,
+    Invocation, RequestAdapterOptions, Runtime, RuntimeDescriptor, Scheme, Tensor, TensorShape,
 };
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngAlgorithm, TestCaseError, TestError, TestRng, TestRunner};
@@ -334,6 +334,13 @@ struct Bounded {
     e: f64,
 }
 
+impl Bounded {
+    /// Whether every rounding of the element stays far from overflow.
+    fn in_range(self) -> bool {
+        self.v.abs() + self.e < f64::from(f32::MAX) / 4.0
+    }
+}
+
 /// Unit roundoff, and a margin per operation for a device that flushes subnormals.
 const U: f64 = f32::EPSILON as f64 / 2.0;
 const TINY: f64 = 4.0 * f32::MIN_POSITIVE as f64;
@@ -347,7 +354,7 @@ fn rounded(v: f64, e: f64) -> Bounded {
 
 /// The chain on the host, from `init`.
 fn model(spec: &ChainSpec, init: &[Vec<f32>]) -> Vec<Vec<Bounded>> {
-    let mut p: Vec<Vec<Bounded>> = init
+    let p = init
         .iter()
         .map(|b| {
             b.iter()
@@ -358,6 +365,11 @@ fn model(spec: &ChainSpec, init: &[Vec<f32>]) -> Vec<Vec<Bounded>> {
                 .collect()
         })
         .collect();
+    model_from(spec, p)
+}
+
+/// The chain on the host, from `p`.
+fn model_from(spec: &ChainSpec, mut p: Vec<Vec<Bounded>>) -> Vec<Vec<Bounded>> {
     for (s, stage) in spec.stages.iter().enumerate() {
         let a = args(spec, s);
         let active = stage.count().min(threads(stage.op)) as usize;
@@ -603,7 +615,7 @@ fn compare(
             let ok = if exact {
                 w.to_bits() == g.to_bits()
             } else {
-                (f64::from(w) - f64::from(g)).abs() <= 2.0 * m.e
+                !m.in_range() || (f64::from(w) - f64::from(g)).abs() <= 2.0 * m.e
             };
             if !ok {
                 return Err(fail(format!(
@@ -619,7 +631,11 @@ fn compare(
 /// The unfused chain within the host model's bound, which checks the model.
 fn check_model(got: &[Vec<f32>], model: &[Vec<Bounded>]) -> Result<(), TestCaseError> {
     for (p, (g, m)) in got.iter().zip(model).enumerate() {
-        if let Some(i) = g.iter().zip(m).position(|(&g, m)| (f64::from(g) - m.v).abs() > m.e) {
+        if let Some(i) = g
+            .iter()
+            .zip(m)
+            .position(|(&g, m)| m.in_range() && (f64::from(g) - m.v).abs() > m.e)
+        {
             return Err(fail(format!(
                 "unfused buffer {p} element {i} is {:?}, the host model {} ± {}",
                 g[i], m[i].v, m[i].e
@@ -679,6 +695,70 @@ fn composed_case(device: &Runtime, k: &Kernels, spec: &ChainSpec) -> Result<(), 
     Ok(())
 }
 
+/// Frames a retained chain runs: frame 1 settles, 2 plans and compiles, 3 promotes, and
+/// the rest replay the fused plan.
+const FRAMES: usize = 5;
+
+fn record(scheme: &mut Scheme, k: &Kernels, spec: &ChainSpec, pool: &[Tensor]) -> Result<(), TestCaseError> {
+    with_stages(k, spec, pool, |stages| {
+        stages
+            .iter()
+            .enumerate()
+            .try_for_each(|(s, stage)| stage.record(scheme, format!("stage{s}")).map(drop))
+    })?
+    .map_err(fail)
+}
+
+/// Automatic fusion of the retained chain against an unfused twin, frame by frame:
+/// byte for byte as recorded, within the host model's bound when relaxed.
+fn automatic_case(
+    device: &Runtime,
+    k: &Kernels,
+    spec: &ChainSpec,
+    policy: ArithmeticPolicy,
+) -> Result<(), TestCaseError> {
+    let _pins = (
+        goldy::test_support::SpecializationOverride::force_disabled(),
+        goldy::test_support::CbReuseOverride::force_enabled(),
+    );
+    let init = pool_data(spec.seed);
+    let ctx = device.create_context().map_err(fail)?;
+    let (unfused_pool, fused_pool) = (pool(device, &init)?, pool(device, &init)?);
+    let mut unfused = Scheme::new(&ctx);
+    unfused.set_automatic_fusion(false);
+    let mut fused = Scheme::new(&ctx);
+    fused.set_automatic_fusion(true);
+    fused.set_arithmetic_policy(policy);
+    record(&mut unfused, k, spec, &unfused_pool)?;
+    record(&mut fused, k, spec, &fused_pool)?;
+    let exact = policy == ArithmeticPolicy::MatchRecorded;
+    let mut bound = model(spec, &init);
+    for frame in 1..=FRAMES {
+        let want = read_back(&mut unfused, &unfused_pool)?;
+        let got = read_back(&mut fused, &fused_pool)?;
+        goldy::test_support::wait_for_fusion_compiles(&mut fused);
+        check_model(&want, &bound)?;
+        compare(&format!("frame {frame}"), &want, &got, &bound, exact)?;
+        bound = model_from(spec, bound);
+    }
+    let report = fused.fusion_report();
+    for region in &report.regions {
+        prop_assert!(
+            region.status == FusionRegionStatus::Promoted,
+            "{:?}: {:?}",
+            region.labels,
+            region.status
+        );
+    }
+    let fusible = expected_rejection(spec).is_none() && (!exact || keeps_statements_apart(device));
+    prop_assert!(
+        !fusible || fused.executed_node_count() < spec.stages.len(),
+        "a fusible chain ran unfused: {:?}",
+        report
+    );
+    Ok(())
+}
+
 fn main() {
     let mut args = libtest_mimic::Arguments::from_args();
     let instance = Instance::new().expect("instance");
@@ -716,6 +796,19 @@ fn main() {
                 rejected.get()
             );
             Ok(())
+        }),
+        trial("automatic_random_chains_match_unfused", |device, k| {
+            check("automatic_random_chains_match_unfused", 16, chain(true), |spec| {
+                automatic_case(device, k, &spec, ArithmeticPolicy::MatchRecorded)
+            })
+        }),
+        trial("relaxed_random_chains_stay_within_rounding_bound", |device, k| {
+            check(
+                "relaxed_random_chains_stay_within_rounding_bound",
+                12,
+                chain(false),
+                |spec| automatic_case(device, k, &spec, ArithmeticPolicy::Relaxed),
+            )
         }),
     ];
     libtest_mimic::run(&args, tests).exit();
