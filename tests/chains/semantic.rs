@@ -501,11 +501,21 @@ fn scalars_in(term: &Term, out: &mut Vec<ScalarParam>) {
 /// The frame the regions in `models` run, through the interpreter: `state` holds every
 /// tensor before it, in the order the models' parcels name them. `None` when a region
 /// is not interpretable bit for bit or binds what `state` does not hold.
+///
+/// `flush` flushes subnormals to zero in `state` and in what each region stores, as
+/// a device does that flushes the operands and results of arithmetic.
 fn interpret(
     models: &[SemanticRegionModel],
     never: bool,
     mut state: Vec<Vec<f32>>,
+    flush: bool,
 ) -> Result<Option<Vec<Vec<f32>>>, TestCaseError> {
+    let flushed = |v: &mut Vec<f32>| {
+        if flush {
+            v.iter_mut().filter(|x| x.is_subnormal()).for_each(|x| *x *= 0.0);
+        }
+    };
+    state.iter_mut().for_each(flushed);
     for model in models {
         let mut env = Environment::new();
         let mut scalars = Vec::new();
@@ -530,7 +540,9 @@ fn interpret(
             Err(e) => return Err(fail(format!("{:?}: {e}", model.labels))),
         }
         for (i, &parcel) in model.parcels.iter().enumerate() {
-            state[parcel.expect("checked above")] = env.parcels.remove(&ParcelId(i as u32)).expect("bound above");
+            let t = parcel.expect("checked above");
+            state[t] = env.parcels.remove(&ParcelId(i as u32)).expect("bound above");
+            flushed(&mut state[t]);
         }
     }
     Ok(Some(state))
@@ -667,6 +679,15 @@ fn same(a: f32, b: f32) -> bool {
     a.to_bits() == b.to_bits() || a == b || (a.is_nan() && b.is_nan())
 }
 
+/// Whether a device stores `want` as `got`: [`same`], or a subnormal flushed to zero.
+///
+/// Metal and Direct3D flush subnormal operands and results of arithmetic, while copies
+/// keep them, so an element matches the interpreter over the tensors as stored or
+/// over them flushed.
+fn stored_as(want: f32, got: f32) -> bool {
+    same(want, got) || (want.is_subnormal() && got == 0.0)
+}
+
 /// Whether the fused frame that turned `state` into `fused` is what the interpreter
 /// computes from the promoted semantic regions of `run`, when they cover all `nodes`
 /// and the device computes them bit for bit. `state` also holds the weight, last.
@@ -683,14 +704,15 @@ fn translation_valid(
     if models.iter().map(|m| m.labels.len()).sum::<usize>() != nodes {
         return Ok(false);
     }
-    let Some(expected) = interpret(&models, never, state)? else {
+    let Some(stored) = interpret(&models, never, state.clone(), false)? else {
         return Ok(false);
     };
-    for (v, (want, got)) in expected.iter().zip(fused).enumerate() {
-        for (i, (&want, &got)) in want.iter().zip(got).enumerate() {
+    let flushed = interpret(&models, never, state, true)?.expect("the same regions interpret");
+    for (v, ((want, flush), got)) in stored.iter().zip(&flushed).zip(fused).enumerate() {
+        for (i, ((&want, &flush), &got)) in want.iter().zip(flush).zip(got).enumerate() {
             prop_assert!(
-                same(want, got),
-                "value {v} element {i}: interpreted {want:?} ({:#010x}), fused {got:?} ({:#010x})\n{:#?}",
+                stored_as(want, got) || stored_as(flush, got),
+                "value {v} element {i}: interpreted {want:?} ({:#010x}), flushed {flush:?}, fused {got:?} ({:#010x})\n{:#?}",
                 want.to_bits(),
                 got.to_bits(),
                 models.iter().map(|m| m.region.to_string()).collect::<Vec<_>>()
