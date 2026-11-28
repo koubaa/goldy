@@ -11,7 +11,7 @@ mod submission;
 use goldy::{
     compute, ArithmeticPolicy, BackendType, ContractionPrecision, FusionRegionStatus, FusionRejection, FusionSchedule,
     FusionTier, GoldyError, NodeId, RequestAdapterOptions, Runtime, RuntimeDescriptor, ScatterMode, Scheme, Tensor,
-    TensorDType, TensorKernels, TensorRecorder, TensorShape,
+    TensorDType, TensorKernels, TensorRecorder, TensorShape, TensorView,
 };
 use std::sync::Mutex;
 
@@ -44,6 +44,8 @@ enum Init {
     F32(TensorShape, Vec<f32>),
     I32(TensorShape, Vec<i32>),
     U32(TensorShape, Vec<u32>),
+    /// The upper halves of the f32s.
+    Bf16(TensorShape, Vec<f32>),
 }
 
 fn tensors(device: &Runtime, init: &[Init]) -> Vec<Tensor> {
@@ -52,6 +54,13 @@ fn tensors(device: &Runtime, init: &[Init]) -> Vec<Tensor> {
             Init::F32(shape, v) => Tensor::from_f32(device, *shape, v),
             Init::I32(shape, v) => Tensor::from_i32(device, *shape, v),
             Init::U32(shape, v) => Tensor::from_u32(device, *shape, v),
+            Init::Bf16(shape, v) => {
+                let bytes: Vec<u8> = v
+                    .iter()
+                    .flat_map(|x| ((x.to_bits() >> 16) as u16).to_le_bytes())
+                    .collect();
+                Tensor::from_bytes(device, *shape, TensorDType::BF16, &bytes)
+            }
         })
         .collect::<Result<_, _>>()
         .expect("tensor")
@@ -689,6 +698,180 @@ fn matrix_product_with_an_epilogue_stays_exact_by_default() {
         assert!(scheme.fusion_report().regions.is_empty());
         return;
     }
+    assert_one_semantic_region(&scheme, 2);
+    assert_eq!(schedule(&scheme), FusionSchedule::Threads);
+}
+
+/// A BF16 matrix at element `offset` of a BF16 slab: a high half when `offset` is odd.
+fn bf16_matrix(slab: &Tensor, offset: u64, rows: u32, cols: u32) -> Result<TensorView<'_>, GoldyError> {
+    TensorView::packed_at(
+        slab.buffer(),
+        TensorDType::BF16,
+        offset,
+        TensorShape::matrix(rows, cols),
+    )
+}
+
+/// `x += W @ h` with a BF16 `W` that starts in a word's high half: the product is a
+/// contraction over the widened factor, summed as `gemv_bf16` sums it, so every
+/// backend's fused kernel stores the unfused bytes.
+#[test]
+fn bf16_product_with_a_pointwise_epilogue() {
+    let _gpu = gpu_lock();
+    let device = runtime();
+    let init = [
+        Init::Bf16(TensorShape::vector(1 + ROWS * INNER), data(1, 1 + ROWS * INNER)),
+        Init::F32(TensorShape::vector(INNER), data(2, INNER)),
+        Init::F32(TensorShape::vector(ROWS), data(3, ROWS)),
+        Init::F32(TensorShape::vector(ROWS), vec![0.0; ROWS as usize]),
+    ];
+    let scheme = fused_matches_unfused(
+        &device,
+        &init,
+        |rec, t| {
+            let w = bf16_matrix(&t[0], 1, ROWS, INNER)?;
+            rec.matmul_bf16_into("project", w, t[1].view(), t[3].view())?;
+            rec.add_into("residual", t[2].view(), t[3].view(), t[2].view())?;
+            Ok((Vec::new(), Vec::new()))
+        },
+        5,
+    );
+    assert_one_semantic_region(&scheme, 2);
+    assert_eq!(scheme.fusion_report().regions[0].forwarded, 1);
+    assert_eq!(schedule(&scheme), gemv_schedule(&device));
+}
+
+/// A buffer holding a BF16 matrix and f32 values, as a slab of mixed weights does:
+/// the product and an epilogue reading the f32 values fuse into one kernel that
+/// binds the buffer once, as words.
+#[test]
+fn bf16_product_and_f32_values_on_one_buffer() {
+    let _gpu = gpu_lock();
+    let device = runtime();
+    let matrix = 1 + ROWS * INNER;
+    let gain_at = matrix.div_ceil(2) + 1;
+    let halves: Vec<u16> = data(1, matrix).iter().map(|v| (v.to_bits() >> 16) as u16).collect();
+    let mut words: Vec<u32> = halves
+        .chunks(2)
+        .map(|w| u32::from(w[0]) | (u32::from(*w.get(1).unwrap_or(&0)) << 16))
+        .collect();
+    words.push(0x7fc0_0000);
+    words.extend(data(3, ROWS).iter().map(|v| v.to_bits()));
+    assert_eq!(words.len() as u32, gain_at + ROWS);
+    let init = [
+        Init::U32(TensorShape::vector(gain_at + ROWS), words),
+        Init::F32(TensorShape::vector(INNER), data(2, INNER)),
+        Init::F32(TensorShape::vector(ROWS), vec![0.0; ROWS as usize]),
+        Init::F32(TensorShape::vector(ROWS), vec![0.0; ROWS as usize]),
+    ];
+    let scheme = fused_matches_unfused(
+        &device,
+        &init,
+        move |rec, t| {
+            let w = bf16_matrix(&t[0], 1, ROWS, INNER)?;
+            let gain = TensorView::packed_at(
+                t[0].buffer(),
+                TensorDType::F32,
+                u64::from(gain_at),
+                TensorShape::vector(ROWS),
+            )?;
+            rec.matmul_bf16_into("project", w, t[1].view(), t[2].view())?;
+            rec.add_into("gain", t[2].view(), gain, t[3].view())?;
+            Ok((Vec::new(), Vec::new()))
+        },
+        5,
+    );
+    assert_one_semantic_region(&scheme, 2);
+}
+
+/// A BF16 product into an f32 one, through a short vector.
+#[test]
+fn bf16_gemv_into_gemv_over_a_short_rank() {
+    let _gpu = gpu_lock();
+    let device = runtime();
+    if !stdlib_gemv(&device) {
+        return;
+    }
+    let (m, rank, k) = (9u32, 5u32, 70u32);
+    let init = [
+        Init::Bf16(TensorShape::vector(3 + rank * k), data(1, 3 + rank * k)),
+        Init::F32(TensorShape::vector(k), data(2, k)),
+        Init::F32(TensorShape::vector(rank), vec![0.0; rank as usize]),
+        Init::F32(TensorShape::matrix(m, rank), data(3, m * rank)),
+        Init::F32(TensorShape::vector(m), vec![0.0; m as usize]),
+    ];
+    let scheme = fused_matches_unfused(
+        &device,
+        &init,
+        |rec, t| {
+            rec.matmul_bf16_into("down", bf16_matrix(&t[0], 3, rank, k)?, t[1].view(), t[2].view())?;
+            rec.matmul_into("forget", t[3].view(), t[2].view(), t[4].view())?;
+            Ok((Vec::new(), Vec::new()))
+        },
+        4,
+    );
+    assert_one_semantic_region(&scheme, 2);
+}
+
+/// `y = W[ids[1]] @ x + b` over BF16 slabs: the slab index is read on the device each
+/// frame, and an index past the slabs stores zeros before the bias, fused or not.
+#[test]
+fn indexed_bf16_gemv_with_an_epilogue() {
+    let _gpu = gpu_lock();
+    let device = runtime();
+    let (slabs, rows, k) = (3u32, 20u32, 48u32);
+    let init = [
+        Init::Bf16(
+            TensorShape::from_dims(&[slabs, rows, k]).unwrap(),
+            data(1, slabs * rows * k),
+        ),
+        Init::F32(TensorShape::vector(k), data(2, k)),
+        Init::U32(TensorShape::vector(3), vec![9, 2, 9]),
+        Init::F32(TensorShape::vector(rows), data(3, rows)),
+        Init::F32(TensorShape::vector(rows), vec![0.0; rows as usize]),
+    ];
+    let mut twin = Twin::new(&device, &init, |rec, t| {
+        rec.matmul_indexed_into("gather", t[0].view(), t[1].view(), t[2].view(), 1, t[4].view())?;
+        let biased = rec.add("bias", t[4].view(), t[3].view())?;
+        Ok((vec![biased], Vec::new()))
+    });
+    twin.frames(4, "slab 2");
+    assert_one_semantic_region(twin.fused(), 2);
+    for (ids, what) in [
+        ([9u32, 0, 9], "slab 0"),
+        ([9, 3, 9], "past the slabs"),
+        ([9, 1, 9], "slab 1"),
+    ] {
+        for (_, t, _) in &twin.runs {
+            t[2].buffer().write(0, bytemuck::cast_slice(&ids)).unwrap();
+        }
+        twin.frames(2, what);
+    }
+    assert_eq!(twin.fused().executed_node_count(), 1);
+}
+
+/// `C = A @ B` with a BF16 `A`, then `max(C, 0)`: one sequential sum per output, as
+/// `gemm_bf16`.
+#[test]
+fn bf16_matrix_product_with_an_epilogue() {
+    let _gpu = gpu_lock();
+    let device = runtime();
+    let (m, n, k) = GEMM;
+    let init = [
+        Init::Bf16(TensorShape::vector(1 + m * k), data(6, 1 + m * k)),
+        Init::F32(TensorShape::matrix(k, n), data(7, k * n)),
+        Init::F32(TensorShape::matrix(m, n), vec![0.0; (m * n) as usize]),
+    ];
+    let scheme = fused_matches_unfused(
+        &device,
+        &init,
+        |rec, t| {
+            rec.matmul_bf16_into("project", bf16_matrix(&t[0], 1, m, k)?, t[1].view(), t[2].view())?;
+            let relu = rec.max_scalar("relu", t[2].view(), 0.0)?;
+            Ok((vec![relu], Vec::new()))
+        },
+        5,
+    );
     assert_one_semantic_region(&scheme, 2);
     assert_eq!(schedule(&scheme), FusionSchedule::Threads);
 }
@@ -1560,6 +1743,82 @@ fn indexed_gemv_honors_a_weight_offset() {
         3,
     );
     assert_one_semantic_region(&scheme, 2);
+}
+
+/// An index past the slabs zeroes the product, and the epilogue still applies to
+/// that zero: the fused output is the bias, as unfused.
+#[test]
+fn an_index_past_the_slabs_zeroes_the_product_before_its_epilogue() {
+    let _gpu = gpu_lock();
+    let device = runtime();
+    let (slabs, rows, k, slot) = (3u32, 20u32, 48u32, 1u32);
+    let init = [
+        Init::F32(
+            TensorShape::from_dims(&[slabs, rows, k]).unwrap(),
+            data(1, slabs * rows * k),
+        ),
+        Init::F32(TensorShape::vector(k), data(2, k)),
+        Init::U32(TensorShape::vector(3), vec![9, 2, 9]),
+        Init::F32(TensorShape::vector(rows), data(3, rows)),
+        Init::F32(TensorShape::vector(rows), vec![0.0; rows as usize]),
+    ];
+    let mut twin = Twin::new(&device, &init, move |rec, t| {
+        rec.matmul_indexed_into("gather", t[0].view(), t[1].view(), t[2].view(), slot, t[4].view())?;
+        let biased = rec.add("bias", t[4].view(), t[3].view())?;
+        Ok((vec![biased], Vec::new()))
+    });
+    twin.frames(2, "in range");
+    for (_, tensors, _) in &twin.runs {
+        tensors[2]
+            .buffer()
+            .write(0, bytemuck::cast_slice(&[9u32, 3, 9]))
+            .expect("rewrite ids");
+    }
+    twin.frames(2, "past the slabs");
+    assert_one_semantic_region(twin.fused(), 2);
+}
+
+/// A gathered product past the slabs is zero where a dense product it feeds reads
+/// it, as unfused.
+#[test]
+fn a_gathered_product_past_the_slabs_feeds_a_dense_product_zeros() {
+    let _gpu = gpu_lock();
+    let device = runtime();
+    let (slabs, rows, k, slot) = (2u32, 24u32, 40u32, 0u32);
+    let init = [
+        Init::F32(
+            TensorShape::from_dims(&[slabs, rows, k]).unwrap(),
+            data(1, slabs * rows * k),
+        ),
+        Init::F32(TensorShape::from_dims(&[k, rows]).unwrap(), data(2, k * rows)),
+        Init::F32(TensorShape::vector(k), data(3, k)),
+        Init::U32(TensorShape::vector(1), vec![1]),
+        Init::F32(TensorShape::vector(rows), vec![0.0; rows as usize]),
+        Init::F32(TensorShape::vector(rows), vec![0.0; rows as usize]),
+        Init::F32(TensorShape::vector(k), vec![0.0; k as usize]),
+    ];
+    let mut twin = Twin::new(&device, &init, move |rec, t| {
+        rec.matmul_indexed_into("up", t[0].view(), t[2].view(), t[3].view(), slot, t[4].view())?;
+        rec.mul_scalar_into("scale", t[4].view(), 0.5, t[5].view())?;
+        rec.matmul_into("down", t[1].view(), t[5].view(), t[6].view())?;
+        Ok((Vec::new(), Vec::new()))
+    });
+    twin.frames(2, "in range");
+    for (_, tensors, _) in &twin.runs {
+        tensors[3]
+            .buffer()
+            .write(0, bytemuck::cast_slice(&[2u32]))
+            .expect("rewrite ids");
+    }
+    twin.frames(2, "past the slabs");
+    for (_, tensors, _) in &twin.runs {
+        tensors[3]
+            .buffer()
+            .write(0, bytemuck::cast_slice(&[0u32]))
+            .expect("rewrite ids");
+    }
+    twin.frames(2, "back in range");
+    assert_one_semantic_region(twin.fused(), 3);
 }
 
 /// A run of slab indices is one contraction. It matches the unfused kernel with the

@@ -277,11 +277,10 @@ impl<'a> TensorRecorder<'a> {
             .a(&weight.backing(), MatMulView::offset(weight.storage_offset()))
             .b(&x.backing(), MatMulView::offset(x.storage_offset()))
             .out(&out.backing(), MatMulView::offset(out.storage_offset()));
-        // The GEMV binds an index vector it does not read without slabs.
+        // The GEMV binds an index vector it does not read without slabs. The weight
+        // stands in for it, so the recording holds nothing the caller does not.
         if n == 1 {
-            builder
-                .extra(self.kernels.unit_u32.buffer(), MatMulView::packed())
-                .record();
+            builder.extra(&weight.backing(), MatMulView::packed()).record();
         } else {
             builder.record();
         }

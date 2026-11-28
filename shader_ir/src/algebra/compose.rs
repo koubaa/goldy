@@ -1,7 +1,7 @@
 //! Sequential composition of regions through the storage they share.
 
 use super::affine::{Affine, IndexParam, IndexVar, Sym};
-use super::region::{Definition, Region, RegionError, Role, Storage, Value};
+use super::region::{Definition, Encoding, Region, RegionError, Role, Storage, Value};
 use super::term::{ScalarParam, Term, ValueId};
 use std::fmt;
 
@@ -69,6 +69,15 @@ impl Storage {
             hi = hi.saturating_add(span.max(0));
         }
         Some((lo, hi))
+    }
+
+    /// The inclusive range of 32-bit words an access over `shape` can touch; see
+    /// [`Self::interval`]. Storages of one parcel compare in words whatever their
+    /// encodings.
+    pub fn words(&self, shape: &[u32], range: &dyn Fn(IndexParam) -> (i64, i64)) -> Option<(i64, i64)> {
+        let per_word = self.encoding.per_word();
+        self.interval(shape, range)
+            .map(|(lo, hi)| (lo.div_euclid(per_word), hi.div_euclid(per_word)))
     }
 
     /// Whether distinct indices within `shape` always touch distinct elements.
@@ -151,6 +160,7 @@ impl Storage {
             parcel: self.parcel,
             offset: self.offset.rename(rename),
             strides: self.strides.clone(),
+            encoding: self.encoding,
         }
     }
 }
@@ -203,7 +213,9 @@ impl Region {
                                 ..value.clone()
                             })
                         }),
-                        [writer] => {
+                        // An output holds f32 words; reading them in another encoding
+                        // is not a reindexing of its value.
+                        [writer] if storage.encoding == Encoding::F32 => {
                             let forward =
                                 out.forward(writer, &storage, value)
                                     .ok_or_else(|| ComposeError::Unforwardable {
@@ -275,14 +287,14 @@ impl Region {
             let r = self.param_range(p);
             (r.start, r.end - 1)
         };
-        let Some((lo, hi)) = storage.interval(shape, &range) else {
+        let Some((lo, hi)) = storage.words(shape, &range) else {
             return Vec::new();
         };
         self.values()
             .filter(|(_, v)| v.role == Role::Output)
             .filter(|(_, v)| {
                 let s = v.storage.as_ref().expect("validated");
-                s.parcel == storage.parcel && s.interval(&v.shape, &range).is_some_and(|(a, b)| a <= hi && lo <= b)
+                s.parcel == storage.parcel && s.words(&v.shape, &range).is_some_and(|(a, b)| a <= hi && lo <= b)
             })
             .map(|(id, _)| id)
             .collect()

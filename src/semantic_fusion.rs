@@ -38,8 +38,8 @@ use crate::parcel::Parcel;
 use crate::task_graph::{DispatchDim, NodeKind, ResourceBinding, ResourceId, TaskNode, TransientId};
 use crate::types::ResourceAccess;
 use goldy_shader_ir::algebra::{
-    self, Affine, BinaryOp, Contraction, ContractionPrecision, Graph, IndexSource, IndexVar, Lowered, Map, Op, OpKind,
-    Operand, Params, ParcelId, ReduceOrder, Role, Storage, Sym, Target, Term, UnaryOp,
+    self, Affine, BinaryOp, Contraction, ContractionPrecision, Encoding, Graph, IndexSource, IndexVar, Lowered, Map,
+    Op, OpKind, Operand, Params, ParcelId, ReduceOrder, Role, Storage, Sym, Target, Term, UnaryOp,
 };
 use goldy_shader_ir::{
     BinOp, BuiltinFn, ElementType, Expr, FusionRejection, KernelDef, KernelId, ParamCategory, ScalarType, Stmt,
@@ -298,12 +298,35 @@ pub(crate) fn matmul(
                 order: GEMV_ORDER,
             }
         }
+        // y[i] = sum{s}(A[i, s] * x[s]) over a packed BF16 `A`, summed as `gemv_bf16`
+        // sums it: the same lanes as `gemv_f32`, each element widened as it is read.
+        MatMulFallback::GemvBf16 if desc.index.is_none() => {
+            let a_off = i64::try_from(a.offset_elements).ok()?;
+            Contraction {
+                extents: vec![m, k],
+                lhs: Operand::new(
+                    "A",
+                    &[m, k],
+                    Storage::strided(pa, a_off, &[i64::from(k), 1]).encoded(Encoding::Bf16),
+                ),
+                rhs: operand("x", &[k], pb, b, &[1])?,
+                out: operand("y", &[m], pc, c, &[1])?,
+                labels: [vec![0, 1], vec![1], vec![0]],
+                order: GEMV_ORDER,
+            }
+        }
         // y[b, i] = sum{s}(A[idx(b), i, s] * x[b, s]), with idx(b) = indices[first + b].
         // `x_stride == 0` broadcasts one right-hand side. An index past `slabs` yields
-        // a zero row, the same masked gather as `gemv_f32_indexed`. Label 0 is the
-        // batch axis, which a fresh expansion binds as `IndexVar::of_label(0)`.
-        MatMulFallback::GemvIndexed if desc.dtype == MatMulDType::F32 && desc.n == 1 => {
+        // a zero row, the same masked gather as `gemv_f32_indexed`, and as `gemv_bf16`
+        // over one BF16 slab. Label 0 is the batch axis, which a fresh expansion binds
+        // as `IndexVar::of_label(0)`.
+        MatMulFallback::GemvIndexed | MatMulFallback::GemvBf16 if desc.n == 1 => {
             let index = desc.index?;
+            let encoding = match desc.dtype {
+                MatMulDType::F32 => Encoding::F32,
+                MatMulDType::BF16 if index.batch == 1 => Encoding::Bf16,
+                _ => return None,
+            };
             if index.slabs == 0 || index.batch == 0 {
                 return None;
             }
@@ -342,7 +365,11 @@ pub(crate) fn matmul(
             let x_off = i64::try_from(b.offset_elements).ok()?;
             Contraction {
                 extents: vec![index.batch, m, k],
-                lhs: Operand::new("A", &[index.batch, m, k], Storage::strided(pa, base, &[0, row, 1])),
+                lhs: Operand::new(
+                    "A",
+                    &[index.batch, m, k],
+                    Storage::strided(pa, base, &[0, row, 1]).encoded(encoding),
+                ),
                 rhs: Operand::new("x", &x_shape, Storage::strided(pb, x_off, &x_strides)),
                 out: Operand::new(
                     "y",
@@ -353,12 +380,27 @@ pub(crate) fn matmul(
                 order: GEMV_ORDER,
             }
         }
-        // BF16 and block-scaled factors are not f32 loads. A contraction site would
-        // drop the decode, so those kernels stay the stdlib GEMV until the algebra
-        // can name the bitcast.
-        MatMulFallback::GemvBf16
+        // C = A @ B over a packed BF16 `A`, one sequential sum per output as `gemm_bf16`.
+        MatMulFallback::GemmBf16 if !desc.transpose_a && !desc.transpose_b && desc.index.is_none() => {
+            let (n64, k64) = (i64::from(n), i64::from(k));
+            let a_off = i64::try_from(a.offset_elements).ok()?;
+            Contraction {
+                extents: vec![m, n, k],
+                lhs: Operand::new(
+                    "A",
+                    &[m, k],
+                    Storage::strided(pa, a_off, &[k64, 1]).encoded(Encoding::Bf16),
+                ),
+                rhs: operand("B", &[k, n], pb, b, &[n64, 1])?,
+                out: operand("C", &[m, n], pc, c, &[n64, 1])?,
+                labels: [vec![0, 2], vec![2, 1], vec![0, 1]],
+                order: ReduceOrder::Sequential,
+            }
+        }
+        // Block-scaled factors decode through a shared scale the algebra cannot name.
+        MatMulFallback::GemvBlock
+        | MatMulFallback::GemvBf16
         | MatMulFallback::GemmBf16
-        | MatMulFallback::GemvBlock
         | MatMulFallback::GemvIndexed => {
             return None;
         }

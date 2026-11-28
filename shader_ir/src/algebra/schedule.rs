@@ -19,13 +19,13 @@
 use super::affine::{Affine, IndexParam, IndexVar, Sym};
 use super::cost::{self, Estimate};
 use super::graph::Graph;
-use super::region::{ParcelId, Region, RegionError, Role, Storage};
+use super::region::{Encoding, ParcelId, Region, RegionError, Role, Storage};
 use super::term::{BinaryOp, CmpOp, ReduceOp, ReduceOrder, ScalarParam, Term, UnaryOp, ValueId};
 use crate::{
     BinOp, BuiltinFn, BuiltinMask, ElementType, Expr, KernelParam, ScalarType, ShaderKernel, SourceMap, Stmt,
     UnaryOp as IrUnaryOp,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 /// How a region's shared output domain maps onto workgroups.
@@ -164,8 +164,11 @@ pub struct IndexSource {
     pub add: i64,
     /// Reduce the adjusted integer modulo this positive value before validation.
     pub modulus: Option<u32>,
-    /// When the loaded value is outside the parameter's declared range, stores that
-    /// depend on it write zero instead of the value computed from the clamped index.
+    /// When the loaded value is outside the parameter's declared range, a reduction
+    /// whose terms read storage the parameter addresses yields zero instead of the
+    /// value computed from the clamped index; what reads the reduction computes from
+    /// that zero. A read through the parameter outside any reduction declines the
+    /// kernel.
     pub zero_if_outside: bool,
 }
 
@@ -232,6 +235,10 @@ pub enum LowerError {
     Contraction {
         output: String,
     },
+    /// A parcel read as halves is also written.
+    Encoding {
+        value: String,
+    },
 }
 
 impl fmt::Display for LowerError {
@@ -258,6 +265,9 @@ impl fmt::Display for LowerError {
             }
             LowerError::Contraction { output } => {
                 write!(f, "the device may contract `{output}` unlike the recorded kernels")
+            }
+            LowerError::Encoding { value } => {
+                write!(f, "`{value}` is stored to a parcel another access reads as halves")
             }
         }
     }
@@ -616,6 +626,20 @@ impl Prepared {
             .expect("validated")
     }
 
+    /// Operations beyond the load that reading an element of `value` takes: the
+    /// word's index, the half's shift, and moving it into an f32.
+    pub(super) fn decode_ops(&self, value: ValueId) -> u64 {
+        match self
+            .region
+            .value(value)
+            .and_then(|v| v.storage.as_ref())
+            .map(|s| s.encoding)
+        {
+            Some(Encoding::Bf16) => 4,
+            _ => 0,
+        }
+    }
+
     fn order_error(&self) -> LowerError {
         LowerError::Order {
             output: self.name(self.bodies[0].0).to_string(),
@@ -631,7 +655,7 @@ impl Prepared {
     /// outputs on one location, and no read of a location another thread writes.
     fn check(&self) -> Result<(), LowerError> {
         let shape = |id: ValueId| self.region.value(id).expect("live").shape.clone();
-        let interval = |id: ValueId| self.storage(id).interval(&shape(id), &|p| self.param_range(p));
+        let interval = |id: ValueId| self.storage(id).words(&shape(id), &|p| self.param_range(p));
         for (k, &(o, _)) in self.bodies.iter().enumerate() {
             if !self.storage(o).injective(&shape(o)) {
                 return Err(LowerError::NotInjective {
@@ -672,10 +696,14 @@ impl Prepared {
                             Sym::Index(_) => ranges.get(&s).copied(),
                         })
                         .expect("validated reads are bounded");
+                    let per_word = storage.encoding.per_word();
+                    let (lo, hi) = (lo.div_euclid(per_word), hi.div_euclid(per_word));
                     for (m, ((o, _), at)) in self.bodies.iter().zip(&self.at).enumerate() {
                         let written = self.storage(*o);
                         // Only a thread of the same part writes the element it reads.
-                        let own = self.part_of[m] == k && written.element(at) == element;
+                        let own = self.part_of[m] == k
+                            && written.encoding == storage.encoding
+                            && written.element(at) == element;
                         if written.parcel != storage.parcel || own {
                             continue;
                         }
@@ -709,7 +737,7 @@ impl Prepared {
             let spanned = storage
                 .interval(&value.shape, &|p| self.param_range(p))
                 .map_or(elements, |(lo, hi)| (hi - lo + 1).max(0) as u64);
-            bytes += 4 * elements.min(spanned);
+            bytes += storage.encoding.bytes() * elements.min(spanned);
         }
         bytes
     }
@@ -722,6 +750,7 @@ impl Prepared {
                 param: self.region.param_name(p).to_string(),
             });
         }
+        let words = self.word_parcels();
         let mut parcels: Vec<(ParcelId, bool)> = Vec::new();
         let mut types: HashMap<ParcelId, ElementType> = HashMap::new();
         let mut note = |parcel: ParcelId, written: bool, ty: ElementType| -> bool {
@@ -738,11 +767,17 @@ impl Prepared {
             if value.role == Role::Temporary || (value.role == Role::Input && self.region.readers(id) == 0) {
                 continue;
             }
-            note(
-                value.storage.as_ref().expect("validated").parcel,
-                value.role == Role::Output,
-                ElementType::F32,
-            );
+            let storage = value.storage.as_ref().expect("validated");
+            let written = value.role == Role::Output;
+            let ty = match words.contains(&storage.parcel) {
+                false => ElementType::F32,
+                true => ElementType::U32,
+            };
+            if (written && ty == ElementType::U32) || !note(storage.parcel, written, ty) {
+                return Err(LowerError::Encoding {
+                    value: value.name.clone(),
+                });
+            }
         }
         for (p, source) in sources.iter().enumerate() {
             if !note(source.parcel, false, source.element_type) {
@@ -784,8 +819,23 @@ impl Prepared {
     }
 
     /// An emitter in the first part; see [`Self::enter`].
+    /// The parcels some access reads as halves. Each binds as words, and its f32
+    /// accesses reinterpret a word.
+    fn word_parcels(&self) -> HashSet<ParcelId> {
+        self.region
+            .values()
+            .filter(|(id, value)| {
+                value.role != Role::Temporary && !(value.role == Role::Input && self.region.readers(*id) == 0)
+            })
+            .filter_map(|(_, value)| value.storage.as_ref())
+            .filter(|storage| storage.encoding != Encoding::F32)
+            .map(|storage| storage.parcel)
+            .collect()
+    }
+
     pub(super) fn emitter(&self) -> Emit<'_> {
         let mut emit = Emit {
+            words: self.word_parcels(),
             region: &self.region,
             names: HashMap::new(),
             ranges: HashMap::new(),
@@ -797,6 +847,7 @@ impl Prepared {
             output: String::new(),
             lane_guard: true,
             chains: Vec::new(),
+            masked: Vec::new(),
         };
         self.enter(&mut emit, 0);
         emit
@@ -852,6 +903,7 @@ impl Prepared {
     /// of an element, and its outputs. A value computed once is counted once, and
     /// `computed` values, which another stage of the kernel provides, not at all.
     pub(super) fn estimate(&self, k: usize, lanes: Option<u32>, hoisted: &[Term], computed: &[&Term]) -> Estimate {
+        let decode = &|value| self.decode_ops(value);
         let part = &self.parts[k];
         let mut known: Vec<&Term> = computed.to_vec();
         let mut chained = Vec::new();
@@ -862,9 +914,9 @@ impl Prepared {
         known.extend(chained.iter().map(|slot| &slot.term));
         let (mut serial, mut loads, mut per_thread) = (0, 0, 0);
         for term in hoisted {
-            serial += cost::serial(term, &known);
+            serial += cost::serial(term, &known, decode);
             loads += cost::loads(term, &known);
-            per_thread += cost::ops(term, &known);
+            per_thread += cost::ops(term, &known, decode);
             known.push(term);
         }
         if let Some(lanes) = lanes {
@@ -879,9 +931,14 @@ impl Prepared {
                     Term::Reduce { body, .. } => &**body,
                     _ => unreachable!("only reductions are grouped"),
                 });
-                serial += steps * (1 + bodies.clone().map(|b| cost::serial(b, &known)).max().unwrap_or(0));
+                serial += steps
+                    * (1 + bodies
+                        .clone()
+                        .map(|b| cost::serial(b, &known, decode))
+                        .max()
+                        .unwrap_or(0));
                 loads += steps * bodies.clone().map(|b| cost::loads(b, &known)).max().unwrap_or(0);
-                per_thread += steps * bodies.map(|b| 1 + cost::ops(b, &known)).sum::<u64>();
+                per_thread += steps * bodies.map(|b| 1 + cost::ops(b, &known, decode)).sum::<u64>();
             }
             if !groups.is_empty() {
                 serial += u64::from(lanes.max(1).ilog2());
@@ -899,7 +956,7 @@ impl Prepared {
             let tree = u64::from(lanes.max(2).ilog2());
             for slot in &chained {
                 let chunks = u64::from(slot.extent).div_ceil(wave).max(1);
-                let per_thread = cost::serial(&slot.term, &[]).div_ceil(u64::from(lanes));
+                let per_thread = cost::serial(&slot.term, &[], decode).div_ceil(u64::from(lanes));
                 serial += chunks * per_thread;
                 loads += chunks * cost::loads(&slot.term, &[]).div_ceil(u64::from(lanes));
                 // Scratch write, the lane tree, and the store, once per chunk.
@@ -911,13 +968,13 @@ impl Prepared {
         let groups = part.elements().div_ceil(u64::from(per_group.max(1))).max(1);
         for slot in &chained {
             // Every workgroup recomputes the vector.
-            work += groups * u64::from(slot.extent) * cost::ops(&slot.term, &[]);
+            work += groups * u64::from(slot.extent) * cost::ops(&slot.term, &[], decode);
         }
         for &n in &part.outputs {
             let body = &self.bodies[n].1;
-            serial += cost::serial(body, &known) + 1;
+            serial += cost::serial(body, &known, decode) + 1;
             loads += cost::loads(body, &known);
-            work += part.elements() * (cost::ops(body, &known) + 1);
+            work += part.elements() * (cost::ops(body, &known, decode) + 1);
             known.extend(top_reductions(body));
         }
         Estimate {
@@ -1279,6 +1336,7 @@ impl Prepared {
                 }
             }
             let loaded = self.load_index_params(k, &sources, &mut work)?;
+            emit.masked = masked(&sources, &loaded);
             let hoisted = self.hoist(k, &mut emit, &mut work)?;
 
             if let Some((lanes, row_elems, exchange)) = lanes {
@@ -1307,7 +1365,7 @@ impl Prepared {
                 decl_dest.extend(part_decls);
                 work.extend(reductions);
             }
-            let values = self.outputs(k, &mut emit, &sources, &loaded)?;
+            let values = self.outputs(k, &mut emit)?;
             let cond = match lanes {
                 Some(_) => bin(BinOp::And, var("valid"), bin(BinOp::Eq, var("lane"), int(0)?)),
                 None => var("valid"),
@@ -1397,13 +1455,19 @@ impl Prepared {
     /// Computes every output of part `k` at element `c{n}` into a local and stores them
     /// all, the stores after every computation. Sequential sibling reductions of the
     /// outputs that span the whole domain share loops.
-    pub(super) fn outputs(
-        &self,
-        k: usize,
-        emit: &mut Emit,
-        sources: &[IndexSource],
-        loaded: &[bool],
-    ) -> Result<Vec<Stmt>, LowerError> {
+    pub(super) fn outputs(&self, k: usize, emit: &mut Emit) -> Result<Vec<Stmt>, LowerError> {
+        for (p, _) in &emit.masked {
+            let sym = Sym::Param(*p);
+            if self.parts[k]
+                .outputs
+                .iter()
+                .any(|&n| reads_outside_reductions(&self.region, &self.bodies[n].1, sym))
+            {
+                return Err(LowerError::IndexSource {
+                    param: self.region.param_name(*p).to_string(),
+                });
+            }
+        }
         let mut values = Vec::new();
         let sequential = self.top_reductions(k, true, |r| {
             matches!(
@@ -1439,7 +1503,6 @@ impl Prepared {
             else {
                 let x = emit.term(term, &mut values)?;
                 values.push(let_float(&name, x));
-                stores.extend(zero_outside(sources, loaded, &name));
                 stores.push(store);
                 continue;
             };
@@ -1456,11 +1519,9 @@ impl Prepared {
                 then_body: guarded,
                 else_body: None,
             });
-            let mut guarded_store = zero_outside(sources, loaded, &name);
-            guarded_store.push(store);
             stores.push(Stmt::If {
                 cond: within,
-                then_body: guarded_store,
+                then_body: vec![store],
                 else_body: None,
             });
         }
@@ -1564,6 +1625,11 @@ pub(super) struct Emit<'a> {
     lane_guard: bool,
     /// Nested lane reductions materialized in workgroup memory for this part.
     chains: Vec<ChainSlot>,
+    /// The [`IndexSource::zero_if_outside`] parameters this part loaded, each with the
+    /// local that says whether its loaded value was in range.
+    pub(super) masked: Vec<(IndexParam, String)>,
+    /// Parcels bound as words; see [`Prepared::word_parcels`].
+    words: HashSet<ParcelId>,
 }
 
 /// A lane-ordered product computed once per workgroup into `slot`, then read at `index`.
@@ -1596,6 +1662,27 @@ impl Emit<'_> {
             Some(range) => self.ranges.insert(Sym::Index(v), range),
             None => self.ranges.remove(&Sym::Index(v)),
         };
+    }
+
+    /// Zeroes `name`, the value of reduction `t`, when `t`'s terms read through a
+    /// masked parameter whose loaded value was outside its range. A nested reduction
+    /// is masked where it is computed; what `t` makes of its zero stands.
+    pub(super) fn mask(&self, t: &Term, name: &str, out: &mut Vec<Stmt>) {
+        let Term::Reduce { body, .. } = t else {
+            return;
+        };
+        for (p, inn) in &self.masked {
+            if reads_outside_reductions(self.region, body, Sym::Param(*p)) {
+                out.push(Stmt::If {
+                    cond: Expr::Unary {
+                        op: IrUnaryOp::Not,
+                        expr: Box::new(var(inn)),
+                    },
+                    then_body: vec![assign(name, float(0.0))],
+                    else_body: None,
+                });
+            }
+        }
     }
 
     fn cached(&self, term: &Term) -> Option<String> {
@@ -1723,6 +1810,7 @@ impl Emit<'_> {
                 &result,
                 slot_at(&scratch, bin(BinOp::Sub, var("local"), var("lane"))),
             ));
+            self.mask(&slot.term, &result, &mut body);
             body.push(Stmt::If {
                 cond: bin(BinOp::And, active, bin(BinOp::Eq, var("lane"), int(0)?)),
                 then_body: vec![Stmt::Assign {
@@ -1793,9 +1881,33 @@ impl Emit<'_> {
                     .value(*value)
                     .and_then(|v| v.storage.as_ref())
                     .expect("after substitution every read is of an input");
-                let load = Expr::Index {
-                    base: Box::new(var(&parcel_name(storage.parcel))),
-                    index: Box::new(cast(self.affine(&storage.element(index))?, "uint")),
+                let element = cast(self.affine(&storage.element(index))?, "uint");
+                let load = match storage.encoding {
+                    Encoding::F32 if self.words.contains(&storage.parcel) => call(
+                        BuiltinFn::AsFloat,
+                        vec![Expr::Index {
+                            base: Box::new(var(&parcel_name(storage.parcel))),
+                            index: Box::new(element),
+                        }],
+                    ),
+                    Encoding::F32 => Expr::Index {
+                        base: Box::new(var(&parcel_name(storage.parcel))),
+                        index: Box::new(element),
+                    },
+                    // The word's half `e & 1` moved into the top of an f32.
+                    Encoding::Bf16 => {
+                        let word = Expr::Index {
+                            base: Box::new(var(&parcel_name(storage.parcel))),
+                            index: Box::new(bin(BinOp::Shr, element.clone(), Expr::LitU32(1))),
+                        };
+                        let shift = bin(
+                            BinOp::Mul,
+                            bin(BinOp::BitAnd, element, Expr::LitU32(1)),
+                            Expr::LitU32(16),
+                        );
+                        let half = bin(BinOp::Shr, word, shift);
+                        call(BuiltinFn::AsFloat, vec![bin(BinOp::Shl, half, Expr::LitU32(16))])
+                    }
                 };
                 let depth = self.depth;
                 let Some((_, loads)) = self.loads.as_mut().filter(|(d, _)| *d == depth) else {
@@ -1946,6 +2058,7 @@ impl Emit<'_> {
                     cond: bin(BinOp::Lt, var(&k), int(i64::from(*extent))?),
                     body: stmts,
                 });
+                self.mask(t, &acc, out);
                 if self.depth == 0 {
                     self.cache.push((t.clone(), acc.clone()));
                 }
@@ -2100,6 +2213,7 @@ impl Emit<'_> {
                         &result,
                         slot(scratch, bin(BinOp::Sub, var("local"), var("lane"))),
                     ));
+                    self.mask(t, &result, out);
                     self.cache.push(((*t).clone(), result));
                 }
                 Ok(reduced.len() as u32 * lanes * elements * 4)
@@ -2134,6 +2248,7 @@ impl Emit<'_> {
                 body.push(halve);
                 out.push(levels(body));
                 for (v, (t, _)) in values.into_iter().zip(reduced) {
+                    self.mask(t, &v, out);
                     self.cache.push(((*t).clone(), v));
                 }
                 Ok(0)
@@ -2167,6 +2282,7 @@ impl Emit<'_> {
             body: step,
         });
         for (t, acc) in group.iter().zip(accs) {
+            self.mask(t, &acc, out);
             self.cache.push(((*t).clone(), acc));
         }
         Ok(())
@@ -2297,22 +2413,46 @@ fn element_address(
     })
 }
 
-/// Stores that depend on an out-of-range index parameter write zero.
-/// `loaded[p]` is whether this part read parameter `p`.
-fn zero_outside(sources: &[IndexSource], loaded: &[bool], name: &str) -> Vec<Stmt> {
+/// The [`IndexSource::zero_if_outside`] parameters among those `loaded`, each with its
+/// `in{p}` local.
+pub(super) fn masked(sources: &[IndexSource], loaded: &[bool]) -> Vec<(IndexParam, String)> {
     sources
         .iter()
         .enumerate()
         .filter(|(p, source)| source.zero_if_outside && loaded.get(*p).copied().unwrap_or(false))
-        .map(|(p, _)| Stmt::If {
-            cond: Expr::Unary {
-                op: IrUnaryOp::Not,
-                expr: Box::new(var(&format!("in{p}"))),
-            },
-            then_body: vec![assign(name, float(0.0))],
-            else_body: None,
-        })
+        .map(|(p, _)| (IndexParam(p as u32), format!("in{p}")))
         .collect()
+}
+
+/// Whether `t` reads storage `sym` addresses.
+fn reads_through(region: &Region, t: &Term, sym: Sym) -> bool {
+    match t {
+        Term::Read { value, index } => {
+            index.iter().any(|a| a.mentions(sym))
+                || region
+                    .value(*value)
+                    .and_then(|v| v.storage.as_ref())
+                    .is_some_and(|s| s.offset.mentions(sym))
+        }
+        _ => {
+            let mut any = false;
+            t.for_each_child(&mut |c| any |= reads_through(region, c, sym));
+            any
+        }
+    }
+}
+
+/// Whether `t` reads storage `sym` addresses outside every reduction.
+fn reads_outside_reductions(region: &Region, t: &Term, sym: Sym) -> bool {
+    match t {
+        Term::Reduce { .. } => false,
+        Term::Read { .. } => reads_through(region, t, sym),
+        _ => {
+            let mut any = false;
+            t.for_each_child(&mut |c| any |= reads_outside_reductions(region, c, sym));
+            any
+        }
+    }
 }
 
 pub(super) fn var(name: &str) -> Expr {

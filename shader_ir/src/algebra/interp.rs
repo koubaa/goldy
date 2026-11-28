@@ -6,7 +6,9 @@ use super::term::{BinaryOp, ReduceOrder, ScalarParam, Term, UnaryOp};
 use std::collections::BTreeMap;
 use std::fmt;
 
-/// Parcel contents and parameter values for [`Region::evaluate`].
+/// Parcel contents and parameter values for [`Region::evaluate`]. A parcel is its
+/// 32-bit words; a storage in another [`Encoding`](super::region::Encoding) reads its
+/// elements out of their bits.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Environment {
     pub parcels: BTreeMap<ParcelId, Vec<f32>>,
@@ -51,7 +53,8 @@ pub enum EvalError {
         param: String,
         value: i64,
     },
-    /// An access through `value`'s storage falls outside its parcel.
+    /// An access through `value`'s storage falls outside its parcel. `len` counts
+    /// elements of the storage's encoding.
     StorageOutOfBounds {
         value: String,
         element: i64,
@@ -228,13 +231,15 @@ impl Eval<'_> {
                             .ok_or_else(|| EvalError::MissingParcel {
                                 value: target.name.clone(),
                             })?;
-                        *usize::try_from(at).ok().and_then(|at| data.get(at)).ok_or_else(|| {
-                            EvalError::StorageOutOfBounds {
+                        let encoding = storage.encoding;
+                        usize::try_from(at)
+                            .ok()
+                            .and_then(|at| encoding.decode(data, at))
+                            .ok_or_else(|| EvalError::StorageOutOfBounds {
                                 value: target.name.clone(),
                                 element: at,
-                                len: data.len(),
-                            }
-                        })?
+                                len: data.len() * encoding.per_word() as usize,
+                            })?
                     }
                 }
             }

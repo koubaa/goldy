@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **BF16 products fuse** — a storage access in the tensor algebra names how its
+  elements are encoded: one f32 per word, or two BF16 halves per word with the even
+  element in the low half. A BF16 matrix-vector product, its indexed form over one slab
+  index, and a BF16 matrix product without transposes lift as contractions over the
+  encoded weight, so automatic fusion composes them with neighbouring algebra as it
+  composes the f32 products. Each read widens its half into an f32, so a fused region
+  keeps the recorded bits. A buffer holding f32 values next to BF16 ones, such as a
+  slab of mixed weights, binds once as words, and its f32 reads reinterpret a word.
+  Outputs are f32; a buffer stored to and read as halves in one kernel is not fused.
+  The interpreter reads encoded storage the same way, and the cost model counts the
+  widening and the halved bytes.
+
 - **`max_reduce_into` / `min_reduce_into`** — the `_into` forms of the max and min
   reductions, with or without the reduced axis, so a description can reduce into its
   own scratch. Entries holding a reduction's identity (such as `-1e30` for a max next
@@ -346,6 +358,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   linking, and `cmake -E copy_if_different` unlinks and recreates its destination, so two
   examples linking at once could fail the build. One `goldy_examples_runtime` target now
   copies them once, before the examples link.
+
+- **A gathered product past the slabs keeps its epilogue** — a fused kernel whose
+  slab index was past the slab count stored zero for every output of the part, so an
+  epilogue that adds a vector stored zero instead of that vector. The zero now replaces the
+  value of each reduction that reads through the index, and what the kernel computes
+  from that zero is stored, as the unfused kernels compute it. A read through such an
+  index outside every reduction declines the region.
+
+- **A BF16 matrix-vector product holds only what its caller binds** — the GEMV bound
+  the `TensorKernels`' unit index vector as the index it does not read, so dropping the
+  `TensorKernels` before replaying the scheme made the next submit return
+  `GoldyError::StaleResource`. It binds the weight in that slot instead.
 
 - **BF16 products read views at any offset** — `matmul_bf16_into` passed the weight's
   offset in `u32` words where the kernel counts BF16 elements, so a weight view past
