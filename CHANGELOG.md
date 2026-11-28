@@ -335,6 +335,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A runtime that compiled a fused kernel drops** — the runtime owned the fused-kernel
+  and stdlib MatMul pipeline caches, and every cached pipeline holds its runtime, so a
+  runtime that ever promoted a fusion or ran a stdlib MatMul was never freed, with its
+  device and every allocation on it. The caches now belong to the runtime's contexts and
+  drop with the last of them; schemes on live contexts still share one compile.
+
 - **BF16 products read views at any offset** — `matmul_bf16_into` passed the weight's
   offset in `u32` words where the kernel counts BF16 elements, so a weight view past
   element 0 read the wrong rows. It also bound `x` and `out` from element 0, and the

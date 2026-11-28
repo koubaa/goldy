@@ -8,7 +8,7 @@ use crate::deposit_pool::DepositExchangePool;
 use crate::error::GoldyError;
 use crate::host_read_pool::HostReadStagingPool;
 use crate::parcel::BytesByKind;
-use crate::runtime::Runtime;
+use crate::runtime::{Runtime, SharedKernels};
 #[cfg(test)]
 use crate::timeline::is_ready;
 use crate::timeline::{ReferenceTable, TimelineValue};
@@ -29,6 +29,8 @@ pub struct Context {
 
 pub(crate) struct ContextInner {
     device: Runtime,
+    /// Holds the runtime's [`SharedKernels`] alive for this context's schemes.
+    kernels: Arc<SharedKernels>,
     handle: ContextHandle,
     deletion_flush: Option<Arc<dyn crate::backend::ContextDeferredDeletionFlush>>,
     gpu_progress: Option<Arc<dyn crate::backend::ContextGpuProgress>>,
@@ -100,9 +102,11 @@ impl Context {
                 backend.clone_context_gpu_progress(handle),
             )
         };
+        let kernels = device.shared_kernels();
         Ok(Self {
             inner: Arc::new(ContextInner {
                 device,
+                kernels,
                 handle,
                 deletion_flush: Some(deletion_flush),
                 gpu_progress,
@@ -119,6 +123,10 @@ impl Context {
     /// The runtime this context is bound to.
     pub fn runtime(&self) -> &Runtime {
         &self.inner.device
+    }
+
+    pub(crate) fn shared_kernels(&self) -> &Arc<SharedKernels> {
+        &self.inner.kernels
     }
 
     #[allow(dead_code)]
