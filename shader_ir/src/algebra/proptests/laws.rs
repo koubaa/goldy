@@ -211,6 +211,21 @@ fn steps() -> impl Strategy<Value = Vec<Step>> {
     prop::collection::vec(step, 1..8)
 }
 
+/// The most selects a sequence hoists in one value. Hoisting splits every operation
+/// over each select it reads, so a body with `n` selects can grow to `2^n` branches,
+/// and sequences that inline and substitute repeatedly reach dozens.
+const HOISTED_SELECTS: usize = 10;
+
+fn selects(term: &Term) -> usize {
+    match term {
+        Term::Unary { arg, .. } => selects(arg),
+        Term::Binary { lhs, rhs, .. } => selects(lhs) + selects(rhs),
+        Term::Select { then, otherwise, .. } => 1 + selects(then) + selects(otherwise),
+        Term::Reduce { body, .. } => selects(body),
+        Term::Lit(_) | Term::Scalar(_) | Term::IndexValue(_) | Term::Read { .. } => 0,
+    }
+}
+
 #[test]
 fn rewrite_sequences_are_exact() {
     check(
@@ -224,7 +239,12 @@ fn rewrite_sequences_are_exact() {
                 let pick = |k: u8| ids[k as usize % ids.len()];
                 match *step {
                     Step::Substitute(k) => drop(r.substitute(pick(k)).unwrap()),
-                    Step::Hoist(k) => drop(r.apply(pick(k), Law::HoistSelect).unwrap()),
+                    Step::Hoist(k) => {
+                        let body = &r.value(pick(k)).unwrap().definition.as_ref().unwrap().body;
+                        if selects(body) <= HOISTED_SELECTS {
+                            r.apply(pick(k), Law::HoistSelect).unwrap();
+                        }
+                    }
                     Step::EliminateDead => drop(r.eliminate_dead()),
                     Step::RoundResults => drop(r.round_results()),
                     Step::InlineTemporaries => drop(r.inline_temporaries()),
