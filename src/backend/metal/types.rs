@@ -704,7 +704,7 @@ pub(crate) struct MetalSubmissionContext {
 /// into a single contiguous Objective-C `MTLResource` pointer array (`barrier_resources`)
 /// so steady-state replay performs zero `HashMap` lookups and zero heap allocations.
 pub(crate) struct MetalCompiledComputeTape {
-    pub residency_snapshot: std::sync::Arc<super::residency::ResidencyLists>,
+    pub residency_snapshot: std::sync::Weak<super::residency::ResidencyLists>,
     pub row_baked: bool,
     pub pipelines: Box<[mtl::ComputePipelineState]>,
     pub buffers: Box<[MTLBuffer]>,

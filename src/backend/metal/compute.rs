@@ -1718,7 +1718,7 @@ fn submit_inner(
         if let Some(sc_arc) = state.contexts.get(&ctx) {
             let mut sc = sc_arc.lock().unwrap();
             let ctx_signaled = sc.timeline_event.as_ref().signaled_value();
-            super::drain_context_deletion_queue_up_to(ld, &mut sc.deletion_queue, ctx_signaled);
+            super::drain_context_deletion_queue_up_to(ld, &mut sc, ctx_signaled);
         }
         let retired = super::context::device_retired(state, device_handle);
         super::process_device_deletions_up_to(state, device_handle, retired);
@@ -2033,7 +2033,7 @@ fn submit_graph_inner(
         if let Some(sc_arc) = state.contexts.get(&ctx) {
             let mut sc = sc_arc.lock().unwrap();
             let ctx_signaled = sc.timeline_event.as_ref().signaled_value();
-            super::drain_context_deletion_queue_up_to(ld, &mut sc.deletion_queue, ctx_signaled);
+            super::drain_context_deletion_queue_up_to(ld, &mut sc, ctx_signaled);
         }
         let retired = super::context::device_retired(state, device_handle);
         super::process_device_deletions_up_to(state, device_handle, retired);
@@ -2054,7 +2054,7 @@ fn submit_graph_inner(
         let compiled_tape = if let Some(ref flat) = pure_compute {
             if let Some(ld) = state.devices.get(&device_handle) {
                 let residency = resolve_context_residency(state, ctx, ld);
-                try_compile_compute_tape(state, residency, flat, allocated_persistent_row)
+                try_compile_compute_tape(state, &residency, flat, allocated_persistent_row)
             } else {
                 None
             }
@@ -2101,7 +2101,7 @@ fn submit_graph_inner(
 
 fn try_compile_compute_tape(
     state: &MetalState,
-    residency_snapshot: Arc<super::residency::ResidencyLists>,
+    residency_snapshot: &Arc<super::residency::ResidencyLists>,
     commands: &[GpuCommand],
     persistent_row: Option<u32>,
 ) -> Option<Arc<super::types::MetalCompiledComputeTape>> {
@@ -2340,7 +2340,7 @@ fn try_compile_compute_tape(
     }
 
     Some(Arc::new(MetalCompiledComputeTape {
-        residency_snapshot,
+        residency_snapshot: Arc::downgrade(residency_snapshot),
         row_baked,
         pipelines: pipelines.into_boxed_slice(),
         buffers: buffers.into_boxed_slice(),
@@ -2620,10 +2620,15 @@ pub(super) fn try_resubmit_retained(
                     && !capture_session.is_active();
                 let active_tape = if can_use_tape {
                     match cached_tape {
-                        Some(ref t) if Arc::ptr_eq(&t.residency_snapshot, &residency) => Some(Arc::clone(t)),
+                        Some(ref t)
+                            if t.residency_snapshot
+                                .upgrade()
+                                .is_some_and(|snap| Arc::ptr_eq(&snap, &residency)) =>
+                        {
+                            Some(Arc::clone(t))
+                        }
                         _ => {
-                            let fresh =
-                                try_compile_compute_tape(state, Arc::clone(&residency), &pure_compute, persistent_row);
+                            let fresh = try_compile_compute_tape(state, &residency, &pure_compute, persistent_row);
                             if let Some(ref built) = fresh {
                                 if let Some(g) = sc_arc.lock().unwrap().retained_graphs.get_mut(&key) {
                                     g.compiled_tape = Some(Arc::clone(built));
@@ -2692,7 +2697,7 @@ pub(super) fn try_resubmit_retained(
                         .queue(signal_value, super::types::PendingDeletion::AccelUpload { buffer });
                 }
                 let ctx_signaled = sc.timeline_event.as_ref().signaled_value();
-                super::drain_context_deletion_queue_up_to(&ld, &mut sc.deletion_queue, ctx_signaled);
+                super::drain_context_deletion_queue_up_to(&ld, &mut sc, ctx_signaled);
             }
             let retired = super::context::device_retired(state, device_handle);
             super::process_device_deletions_up_to(state, device_handle, retired);

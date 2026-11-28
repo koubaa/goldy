@@ -181,6 +181,7 @@ impl MetalFrameTable {
         self.persistent.tokens()
     }
 
+    #[allow(dead_code)]
     pub(super) fn staging_buffer(&self) -> Option<&mtl::BufferRef> {
         self.staging.as_deref()
     }
