@@ -1,7 +1,9 @@
-//! Scheme / kernel binding: parent bindless slot + BufferRange envelope.
+//! Scheme / kernel binding: parent bindless slot (or its storage window) + BufferRange envelope.
 
 use super::view::{TensorBacking, TensorView};
 use super::Tensor;
+use crate::buffer::StorageWindow;
+use crate::error::GoldyError;
 use crate::scheme::SchemeBindable;
 use crate::task_graph::ResourceId;
 use crate::temporary::TEMPORARY_SLOT_PLACEHOLDER;
@@ -79,6 +81,21 @@ impl SchemeBindable for TensorView<'_> {
 }
 
 impl TensorView<'_> {
+    /// The window of its buffer this view binds through: the buffer's own descriptors at
+    /// base 0 unless the buffer is larger than the runtime's storage binding range.
+    /// `None` for a temporary.
+    pub(crate) fn window(&self) -> Result<Option<StorageWindow>, GoldyError> {
+        let TensorBacking::Buffer(buffer) = self.backing else {
+            return Ok(None);
+        };
+        let (lo, len) = self.byte_envelope()?;
+        buffer
+            .whole()
+            .window(lo, lo + len)
+            .map(Some)
+            .map_err(|e| GoldyError::Validation(format!("tensor view: {e}")))
+    }
+
     /// The parent buffer, or the byte range of it this view can touch.
     fn envelope_id(&self) -> ResourceId {
         match self.backing {
@@ -141,5 +158,23 @@ impl crate::kernel::KernelBindable for Tensor {
 
     fn __goldy_kernel_identity(&self) -> crate::kernel::KernelArgIdentity {
         crate::kernel::KernelArgIdentity(self.resource_identity())
+    }
+}
+
+/// A view bound through a window of its buffer that starts past byte 0. Its element
+/// offsets count from the window's base.
+pub(crate) struct WindowedView<'a> {
+    pub(crate) view: TensorView<'a>,
+    pub(crate) window: StorageWindow,
+}
+
+impl SchemeBindable for WindowedView<'_> {
+    fn resolve(&self, scheme: &mut crate::scheme::Scheme, access: ResourceAccess) -> crate::scheme::SchemeBindResult {
+        let (identity, _) = self.view.resolve(scheme, access);
+        (identity, self.window.resource_index(access))
+    }
+
+    fn resource_identity(&self) -> Option<ResourceId> {
+        Some(self.view.envelope_id())
     }
 }

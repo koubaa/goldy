@@ -303,9 +303,21 @@ impl<'a> SchemeNodeStart<'a> {
         if matches!(access, NodeAccess::Write | NodeAccess::ReadWrite) {
             view.layout().require_writeable("kernel tensor")?;
         }
-        let coords = view.layout().gpu_coords()?;
-        self.tensor_layouts.push(coords);
-        Ok(self.bind_resource(&view, access))
+        let mut coords = view.layout().gpu_coords()?;
+        match view.window()? {
+            Some(window) if window.base > 0 => {
+                let base = window.base / expected_dtype.size_bytes() as u64;
+                coords.offset -= u32::try_from(base).map_err(|_| {
+                    crate::error::GoldyError::Validation("tensor layout: window base does not fit in u32".into())
+                })?;
+                self.tensor_layouts.push(coords);
+                Ok(self.bind_resource(&crate::tensor::bind::WindowedView { view, window }, access))
+            }
+            _ => {
+                self.tensor_layouts.push(coords);
+                Ok(self.bind_resource(&view, access))
+            }
+        }
     }
 
     /// Pack collected tensor layouts into a scheme-owned metadata parcel and bind it last.

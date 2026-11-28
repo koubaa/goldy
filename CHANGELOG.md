@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Buffers past one storage binding** — `RuntimeCapabilities::storage_binding_range`
+  reports how many bytes one storage binding addresses (Vulkan `maxStorageBufferRange`,
+  128 MiB on lavapipe; unbounded elsewhere), and `Runtime::storage_binding_range` the
+  value a runtime uses, which `RuntimeDescriptor::storage_binding_range` may lower. A
+  larger buffer's own descriptor covers its first range, and the rest binds through
+  windows of the range, each starting half a range after the last. A tensor view binds
+  the window it starts in, with its offsets counted from that window, so any view of up
+  to half the range binds on every device; a wider one that runs past its window is a
+  record error naming the range. A matrix product binds each operand the same way, and a
+  dense product whose row-major matrix spans more than one window records one product
+  per run of rows that fits a window. Fused kernels bind a buffer's own descriptor, so
+  views past the first window run as recorded.
+
 - **BF16 products fuse** — a storage access in the tensor algebra names how its
   elements are encoded: one f32 per word, or two BF16 halves per word with the even
   element in the low half. A BF16 matrix-vector product, its indexed form over one slab
@@ -346,6 +359,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   part of the fused identity.
 
 ### Fixed
+
+- **Vulkan storage descriptors stay within `maxStorageBufferRange`** — a storage buffer
+  larger than the device's range wrote a descriptor over the whole buffer, which
+  violates `VUID-VkWriteDescriptorSet-descriptorType-00333`; lavapipe happened to read
+  it, and the validation layer rejects it. Descriptors now stop at the range, and the
+  rest of the buffer binds through windows (see "Buffers past one storage binding").
 
 - **A gathered product past the slabs keeps its epilogue** — a fused kernel whose
   slab index was past the slab count stored zero for every output of the part, so an

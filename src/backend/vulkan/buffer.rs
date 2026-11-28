@@ -222,7 +222,7 @@ pub(super) fn create(
             let buffer_info = vk::DescriptorBufferInfo::default()
                 .buffer(buffer)
                 .offset(0)
-                .range(logical_size.max(1));
+                .range(descriptor_range(logical_device, is_storage, logical_size));
 
             let binding = if is_storage {
                 types::bindless_bindings::STORAGE_BUFFERS
@@ -383,7 +383,7 @@ pub(super) fn create_sparse_with_capacity(
             let buffer_info = vk::DescriptorBufferInfo::default()
                 .buffer(buffer)
                 .offset(0)
-                .range(logical_size.max(1));
+                .range(descriptor_range(ld, true, logical_size));
 
             let write = vk::WriteDescriptorSet::default()
                 .dst_set(descriptor_set)
@@ -590,16 +590,14 @@ pub(super) fn set_logical_size(
         }
     }
 
-    let bindless_descriptor_set = devices
-        .get(&device_handle)
-        .context("Invalid device handle")?
-        .bindless_descriptor_set;
+    let logical_device = devices.get(&device_handle).context("Invalid device handle")?;
+    let bindless_descriptor_set = logical_device.bindless_descriptor_set;
 
     if let (Some(descriptor_set), Some(bindless_index)) = (bindless_descriptor_set, bindless_index) {
         let buffer_info = vk::DescriptorBufferInfo::default()
             .buffer(vkbuf)
             .offset(0)
-            .range(new_logical_size.max(1));
+            .range(descriptor_range(logical_device, is_storage, new_logical_size));
 
         let binding = if is_storage {
             types::bindless_bindings::STORAGE_BUFFERS
@@ -764,16 +762,14 @@ fn set_logical_size_sparse(
         }
     }
 
-    let bindless_descriptor_set = devices
-        .get(&device_handle)
-        .context("Invalid device handle")?
-        .bindless_descriptor_set;
+    let logical_device = devices.get(&device_handle).context("Invalid device handle")?;
+    let bindless_descriptor_set = logical_device.bindless_descriptor_set;
 
     if let (Some(descriptor_set), Some(bindless_index)) = (bindless_descriptor_set, bindless_index) {
         let buffer_info = vk::DescriptorBufferInfo::default()
             .buffer(vkbuf)
             .offset(0)
-            .range(new_logical_size.max(1));
+            .range(descriptor_range(logical_device, is_storage, new_logical_size));
 
         let binding = if is_storage {
             types::bindless_bindings::STORAGE_BUFFERS
@@ -1082,7 +1078,7 @@ pub(super) fn resize(
         let buffer_info = vk::DescriptorBufferInfo::default()
             .buffer(new_buffer)
             .offset(0)
-            .range(new_size);
+            .range(descriptor_range(logical_ref, is_storage, new_size));
 
         let binding = if is_storage {
             types::bindless_bindings::STORAGE_BUFFERS
@@ -1195,12 +1191,11 @@ pub(super) fn resize(
                     st.bindless_index.context("internal: view bindless")?,
                 )
             };
-            let range = view_size.max(1);
+            let logical_device = devices.get(&device_handle).unwrap();
             let buffer_info = vk::DescriptorBufferInfo::default()
                 .buffer(new_buffer)
                 .offset(off)
-                .range(range);
-            let logical_device = devices.get(&device_handle).unwrap();
+                .range(descriptor_range(logical_device, true, view_size));
             let write = vk::WriteDescriptorSet::default()
                 .dst_set(descriptor_set)
                 .dst_binding(types::bindless_bindings::STORAGE_BUFFERS)
@@ -1298,6 +1293,17 @@ fn queue_pending_deletion(
     device.deletion_queue.lock().unwrap().queue(requirements, deletion);
 }
 
+/// The range of a descriptor over `bytes` of a buffer. A storage descriptor stops at
+/// the device's storage binding range; the rest of a larger buffer binds through windows.
+fn descriptor_range(device: &types::LogicalDevice, is_storage: bool, bytes: u64) -> u64 {
+    let bytes = bytes.max(1);
+    if is_storage {
+        bytes.min(device.storage_binding_range.load(std::sync::atomic::Ordering::Relaxed))
+    } else {
+        bytes
+    }
+}
+
 /// Create a view into a sub-region of an existing buffer.
 ///
 /// The view gets its own bindless descriptor at `[offset, offset+size)` of the parent.
@@ -1364,7 +1370,7 @@ pub(super) fn create_view(
             let buffer_info = vk::DescriptorBufferInfo::default()
                 .buffer(vk_buffer)
                 .offset(offset)
-                .range(size);
+                .range(descriptor_range(logical_device, true, size));
 
             let write = vk::WriteDescriptorSet::default()
                 .dst_set(descriptor_set)
