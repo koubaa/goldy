@@ -2127,7 +2127,12 @@ fn try_compile_compute_tape(
     let row_baked = persistent_row.is_some();
     let row_base = persistent_row.unwrap_or(0) * crate::frame_table::FRAME_TABLE_ROW_STRIDE;
 
-    let mut intern_buf = |handle: super::BufferHandle| -> Option<(u32, u64)> {
+    fn intern_tape_buf(
+        state: &MetalState,
+        buffers: &mut Vec<mtl::Buffer>,
+        buffer_map: &mut std::collections::HashMap<super::BufferHandle, (u32, u64)>,
+        handle: super::BufferHandle,
+    ) -> Option<(u32, u64)> {
         if let Some(&entry) = buffer_map.get(&handle) {
             return Some(entry);
         }
@@ -2136,7 +2141,7 @@ fn try_compile_compute_tape(
         buffers.push(buf_state.buffer.clone());
         buffer_map.insert(handle, (idx, buf_state.size));
         Some((idx, buf_state.size))
-    };
+    }
 
     macro_rules! ensure_compute_compile {
         () => {
@@ -2218,7 +2223,7 @@ fn try_compile_compute_tape(
             }
             GpuCommand::DispatchIndirect { buffer, offset, .. } => {
                 let (_, threads_per_group) = current_pipeline?;
-                let (buffer_idx, _) = intern_buf(*buffer)?;
+                let (buffer_idx, _) = intern_tape_buf(state, &mut buffers, &mut buffer_map, *buffer)?;
                 ensure_compute_compile!();
                 let (layout, has_layout) = match pending_layout.take() {
                     Some(l) => (l, true),
@@ -2240,7 +2245,7 @@ fn try_compile_compute_tape(
                 if in_compute {
                     let start = u32::try_from(barrier_resources.len()).ok()?;
                     for (handle, _) in buf_entries {
-                        if let Some((buf_idx, _)) = intern_buf(*handle) {
+                        if let Some((buf_idx, _)) = intern_tape_buf(state, &mut buffers, &mut buffer_map, *handle) {
                             let buf_ref: &mtl::BufferRef = &buffers[buf_idx as usize];
                             let res_ref = unsafe { std::mem::transmute::<&mtl::BufferRef, &mtl::ResourceRef>(buf_ref) };
                             barrier_resources.push(std::ptr::from_ref(res_ref) as usize);
@@ -2271,7 +2276,7 @@ fn try_compile_compute_tape(
                 }
             }
             GpuCommand::ClearBuffer { buffer, offset, size } => {
-                let (buffer_idx, buf_size) = intern_buf(*buffer)?;
+                let (buffer_idx, buf_size) = intern_tape_buf(state, &mut buffers, &mut buffer_map, *buffer)?;
                 let clear_size = if *size == 0 {
                     buf_size.saturating_sub(*offset)
                 } else {
@@ -2302,8 +2307,8 @@ fn try_compile_compute_tape(
                 dst_offset,
                 size,
             } => {
-                let (src_idx, src_size) = intern_buf(*src)?;
-                let (dst_idx, dst_size) = intern_buf(*dst)?;
+                let (src_idx, src_size) = intern_tape_buf(state, &mut buffers, &mut buffer_map, *src)?;
+                let (dst_idx, dst_size) = intern_tape_buf(state, &mut buffers, &mut buffer_map, *dst)?;
                 if src_offset.saturating_add(*size) > src_size || dst_offset.saturating_add(*size) > dst_size {
                     return None;
                 }
