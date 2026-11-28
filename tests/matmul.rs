@@ -113,6 +113,36 @@ fn gemv_reads_weighted_offset() {
     assert_eq!(read_f32(&mut scheme, &out), vec![3.0, 4.0]);
 }
 
+/// Large enough that Apple GPUs hand it to `MPSMatrixMultiplication`, which runs only
+/// on devices MPS supports.
+#[test]
+fn gemm_above_the_library_threshold_matches_reference() {
+    let _gpu = gpu_lock();
+    let device = runtime();
+    let ctx = submission::submission_context(&device);
+    let (m, n, k) = (143usize, 33usize, 33usize);
+    let a = pseudo_random(m * k, 7);
+    let b = pseudo_random(k * n, 11);
+    let a_buf = device.acquire_buffer_with_data(&a, BufferKind::Scattered).unwrap();
+    let b_buf = device.acquire_buffer_with_data(&b, BufferKind::Scattered).unwrap();
+    let c_buf = device
+        .acquire_buffer_with_data(&vec![0.0f32; m * n], BufferKind::Scattered)
+        .unwrap();
+    let mut scheme = Scheme::new(&ctx);
+    scheme
+        .matmul("gemm", MatMulDesc::gemm(m as u32, n as u32, k as u32))
+        .a(&a_buf, MatMulView::packed())
+        .b(&b_buf, MatMulView::packed())
+        .out(&c_buf, MatMulView::packed())
+        .record();
+    let got = read_f32(&mut scheme, &c_buf);
+    for (i, &g) in got.iter().enumerate() {
+        let (r, c) = (i / n, i % n);
+        let want: f64 = (0..k).map(|j| f64::from(a[r * k + j]) * f64::from(b[j * n + c])).sum();
+        assert!((f64::from(g) - want).abs() <= 1e-4, "c[{r}][{c}] = {g}, want {want}");
+    }
+}
+
 fn pseudo_random(len: usize, seed: u32) -> Vec<f32> {
     let mut state = seed.wrapping_mul(2_654_435_761).wrapping_add(1);
     (0..len)

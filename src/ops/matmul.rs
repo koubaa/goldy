@@ -505,6 +505,11 @@ pub(crate) fn use_native(
     fallback: MatMulFallback,
     stdlib_gemm_ok: bool,
 ) -> bool {
+    // A virtual machine's paravirtual Apple GPU is one MPS does not support
+    // (`MPSSupportsMTLDevice` is false); its kernels encode but write nothing.
+    if backend == BackendType::Metal && adapter_name.to_lowercase().contains("paravirtual") {
+        return false;
+    }
     let tuning = MatMulTuning::resolve(MatMulHardware::detect(backend, adapter_name));
     use_native_with(env_policy(), tuning, backend, desc, fallback, stdlib_gemm_ok)
 }
@@ -1189,5 +1194,15 @@ mod tests {
         assert_eq!(apple_m_generation("Apple M2 Pro"), Some(2));
         assert_eq!(apple_m_generation("Apple M10 Ultra"), Some(10));
         assert_eq!(apple_m_generation("AMD Radeon Pro 5500M"), None);
+    }
+
+    #[test]
+    fn the_paravirtual_apple_gpu_never_runs_mps() {
+        let desc = MatMulDesc::gemm(143, 33, 33);
+        let gemm = |name| use_native(BackendType::Metal, name, &desc, MatMulFallback::Gemm, true);
+        assert!(!gemm("Apple Paravirtual device"));
+        if env_policy() == MatMulPolicy::Default {
+            assert!(gemm("Apple M1"));
+        }
     }
 }
