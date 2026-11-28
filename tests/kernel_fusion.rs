@@ -728,8 +728,13 @@ fn main() {
             }
         }),
         libtest_mimic::Trial::test("auto_fusion_promotes_and_replays_gpu", {
-            let device = Arc::clone(&device);
             move || {
+                // Fused compiles are cached per runtime, and concurrent trials fuse this
+                // same chain, so a shared runtime could promote it a frame early.
+                let instance = Instance::new()?;
+                let device = instance
+                    .request_adapter(&RequestAdapterOptions::default())?
+                    .request_runtime(&RuntimeDescriptor::default())?;
                 let _pins = auto_fusion_pins();
                 let k = Chain {
                     scale: scale::Kernel::prepare(&device)?,
