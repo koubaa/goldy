@@ -741,6 +741,49 @@ fn bf16_product_with_a_pointwise_epilogue() {
     assert_eq!(schedule(&scheme), gemv_schedule(&device));
 }
 
+/// A buffer holding a BF16 matrix and f32 values, as a slab of mixed weights does:
+/// the product and an epilogue reading the f32 values fuse into one kernel that
+/// binds the buffer once, as words.
+#[test]
+fn bf16_product_and_f32_values_on_one_buffer() {
+    let _gpu = gpu_lock();
+    let device = runtime();
+    let matrix = 1 + ROWS * INNER;
+    let gain_at = matrix.div_ceil(2) + 1;
+    let halves: Vec<u16> = data(1, matrix).iter().map(|v| (v.to_bits() >> 16) as u16).collect();
+    let mut words: Vec<u32> = halves
+        .chunks(2)
+        .map(|w| u32::from(w[0]) | (u32::from(*w.get(1).unwrap_or(&0)) << 16))
+        .collect();
+    words.push(0x7fc0_0000);
+    words.extend(data(3, ROWS).iter().map(|v| v.to_bits()));
+    assert_eq!(words.len() as u32, gain_at + ROWS);
+    let init = [
+        Init::U32(TensorShape::vector(gain_at + ROWS), words),
+        Init::F32(TensorShape::vector(INNER), data(2, INNER)),
+        Init::F32(TensorShape::vector(ROWS), vec![0.0; ROWS as usize]),
+        Init::F32(TensorShape::vector(ROWS), vec![0.0; ROWS as usize]),
+    ];
+    let scheme = fused_matches_unfused(
+        &device,
+        &init,
+        move |rec, t| {
+            let w = bf16_matrix(&t[0], 1, ROWS, INNER)?;
+            let gain = TensorView::packed_at(
+                t[0].buffer(),
+                TensorDType::F32,
+                u64::from(gain_at),
+                TensorShape::vector(ROWS),
+            )?;
+            rec.matmul_bf16_into("project", w, t[1].view(), t[2].view())?;
+            rec.add_into("gain", t[2].view(), gain, t[3].view())?;
+            Ok((Vec::new(), Vec::new()))
+        },
+        5,
+    );
+    assert_one_semantic_region(&scheme, 2);
+}
+
 /// A BF16 product into an f32 one, through a short vector.
 #[test]
 fn bf16_gemv_into_gemv_over_a_short_rank() {

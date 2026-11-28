@@ -25,7 +25,7 @@ use crate::{
     BinOp, BuiltinFn, BuiltinMask, ElementType, Expr, KernelParam, ScalarType, ShaderKernel, SourceMap, Stmt,
     UnaryOp as IrUnaryOp,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 /// How a region's shared output domain maps onto workgroups.
@@ -235,7 +235,7 @@ pub enum LowerError {
     Contraction {
         output: String,
     },
-    /// A parcel is read in two encodings, or written and read in another encoding.
+    /// A parcel read as halves is also written.
     Encoding {
         value: String,
     },
@@ -267,10 +267,7 @@ impl fmt::Display for LowerError {
                 write!(f, "the device may contract `{output}` unlike the recorded kernels")
             }
             LowerError::Encoding { value } => {
-                write!(
-                    f,
-                    "`{value}` holds its parcel in an encoding another access does not share"
-                )
+                write!(f, "`{value}` is stored to a parcel another access reads as halves")
             }
         }
     }
@@ -753,6 +750,7 @@ impl Prepared {
                 param: self.region.param_name(p).to_string(),
             });
         }
+        let words = self.word_parcels();
         let mut parcels: Vec<(ParcelId, bool)> = Vec::new();
         let mut types: HashMap<ParcelId, ElementType> = HashMap::new();
         let mut note = |parcel: ParcelId, written: bool, ty: ElementType| -> bool {
@@ -770,11 +768,12 @@ impl Prepared {
                 continue;
             }
             let storage = value.storage.as_ref().expect("validated");
-            let ty = match storage.encoding {
-                Encoding::F32 => ElementType::F32,
-                Encoding::Bf16 => ElementType::U32,
+            let written = value.role == Role::Output;
+            let ty = match words.contains(&storage.parcel) {
+                false => ElementType::F32,
+                true => ElementType::U32,
             };
-            if !note(storage.parcel, value.role == Role::Output, ty) {
+            if (written && ty == ElementType::U32) || !note(storage.parcel, written, ty) {
                 return Err(LowerError::Encoding {
                     value: value.name.clone(),
                 });
@@ -820,8 +819,23 @@ impl Prepared {
     }
 
     /// An emitter in the first part; see [`Self::enter`].
+    /// The parcels some access reads as halves. Each binds as words, and its f32
+    /// accesses reinterpret a word.
+    fn word_parcels(&self) -> HashSet<ParcelId> {
+        self.region
+            .values()
+            .filter(|(id, value)| {
+                value.role != Role::Temporary && !(value.role == Role::Input && self.region.readers(*id) == 0)
+            })
+            .filter_map(|(_, value)| value.storage.as_ref())
+            .filter(|storage| storage.encoding != Encoding::F32)
+            .map(|storage| storage.parcel)
+            .collect()
+    }
+
     pub(super) fn emitter(&self) -> Emit<'_> {
         let mut emit = Emit {
+            words: self.word_parcels(),
             region: &self.region,
             names: HashMap::new(),
             ranges: HashMap::new(),
@@ -1614,6 +1628,8 @@ pub(super) struct Emit<'a> {
     /// The [`IndexSource::zero_if_outside`] parameters this part loaded, each with the
     /// local that says whether its loaded value was in range.
     pub(super) masked: Vec<(IndexParam, String)>,
+    /// Parcels bound as words; see [`Prepared::word_parcels`].
+    words: HashSet<ParcelId>,
 }
 
 /// A lane-ordered product computed once per workgroup into `slot`, then read at `index`.
@@ -1867,6 +1883,13 @@ impl Emit<'_> {
                     .expect("after substitution every read is of an input");
                 let element = cast(self.affine(&storage.element(index))?, "uint");
                 let load = match storage.encoding {
+                    Encoding::F32 if self.words.contains(&storage.parcel) => call(
+                        BuiltinFn::AsFloat,
+                        vec![Expr::Index {
+                            base: Box::new(var(&parcel_name(storage.parcel))),
+                            index: Box::new(element),
+                        }],
+                    ),
                     Encoding::F32 => Expr::Index {
                         base: Box::new(var(&parcel_name(storage.parcel))),
                         index: Box::new(element),

@@ -203,8 +203,10 @@ fn words_bound_what_an_encoded_access_touches() {
     assert_eq!(f.words(&[4], &range), Some((1, 4)));
 }
 
+/// One parcel read as f32 words and as halves binds as words; its f32 reads
+/// reinterpret a word.
 #[test]
-fn a_parcel_is_read_in_one_encoding() {
+fn a_parcel_read_in_both_encodings_binds_as_words() {
     let n = 4;
     let mut r = Region::new();
     let i = r.index("i");
@@ -221,7 +223,24 @@ fn a_parcel_is_read_in_one_encoding() {
         Term::read(a, vec![Affine::from(i)]) + Term::read(b, vec![Affine::from(i)]),
         Storage::packed(ParcelId(1), &[n]),
     );
-    assert!(matches!(lower(&r, &[]), Err(LowerError::Encoding { .. })));
+    let lowered = lower(&r, &[]).unwrap();
+    let p0 = &lowered.kernel.params[0];
+    assert_eq!((p0.name.as_str(), p0.slang_type.as_str()), ("p0", "uint"));
+    assert!(source(&lowered).contains("asfloat(p0["), "{}", source(&lowered));
+
+    let a_values = [1.5, -0.0, f32::NAN, 6.0];
+    let (halves, widened) = packed(0, &[0.25, -3.0, 1.0e-39, f32::INFINITY]);
+    let mut words = a_values.to_vec();
+    words.extend(halves);
+    let env = Environment::new()
+        .with_parcel(ParcelId(0), words)
+        .with_parcel(ParcelId(1), vec![0.0; n as usize]);
+    let got: Vec<u32> = run(&r, &env).parcels[&ParcelId(1)]
+        .iter()
+        .map(|v| v.to_bits())
+        .collect();
+    let want: Vec<u32> = a_values.iter().zip(&widened).map(|(a, b)| (a + b).to_bits()).collect();
+    assert_eq!(got, want);
 }
 
 /// A kernel that writes words of a parcel it reads as halves would race; lowering
