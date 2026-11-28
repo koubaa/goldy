@@ -770,6 +770,21 @@ fn emit_call(func: BuiltinFn, args: &[Expr], builtins: &BuiltinMask, tensor_slot
             assert_eq!(args.len(), 2);
             format!("goldy_exact_div({})", join_args(args, builtins, tensor_slots))
         }
+        BuiltinFn::ExactSqrt
+        | BuiltinFn::ExactExp
+        | BuiltinFn::ExactLog
+        | BuiltinFn::ExactSin
+        | BuiltinFn::ExactCos => {
+            assert_eq!(args.len(), 1);
+            let name = match func {
+                BuiltinFn::ExactSqrt => "sqrt",
+                BuiltinFn::ExactExp => "exp",
+                BuiltinFn::ExactLog => "log",
+                BuiltinFn::ExactSin => "sin",
+                _ => "cos",
+            };
+            format!("goldy_exact_{name}({})", join_args(args, builtins, tensor_slots))
+        }
     }
 }
 

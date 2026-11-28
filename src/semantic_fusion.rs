@@ -670,6 +670,23 @@ impl<'a> Lift<'a> {
                     UnaryOp::Round,
                     Term::binary(BinaryOp::Div, self.expr(a)?, self.expr(b)?),
                 ),
+                (
+                    f @ (BuiltinFn::ExactSqrt
+                    | BuiltinFn::ExactExp
+                    | BuiltinFn::ExactLog
+                    | BuiltinFn::ExactSin
+                    | BuiltinFn::ExactCos),
+                    [a],
+                ) => {
+                    let op = match f {
+                        BuiltinFn::ExactSqrt => UnaryOp::Sqrt,
+                        BuiltinFn::ExactExp => UnaryOp::Exp,
+                        BuiltinFn::ExactLog => UnaryOp::Log,
+                        BuiltinFn::ExactSin => UnaryOp::Sin,
+                        _ => UnaryOp::Cos,
+                    };
+                    Term::unary(UnaryOp::Round, Term::unary(op, self.expr(a)?))
+                }
                 (f, [a]) => {
                     let op = match f {
                         BuiltinFn::Abs => UnaryOp::Abs,

@@ -1835,6 +1835,20 @@ impl Emit<'_> {
                     let x = self.term(arg, out)?;
                     call(BuiltinFn::ExactDiv, vec![float(1.0), x])
                 }
+                Term::Unary {
+                    op: op @ (UnaryOp::Sqrt | UnaryOp::Exp | UnaryOp::Log | UnaryOp::Sin | UnaryOp::Cos),
+                    arg,
+                } => {
+                    let x = self.term(arg, out)?;
+                    let exact = match op {
+                        UnaryOp::Sqrt => BuiltinFn::ExactSqrt,
+                        UnaryOp::Exp => BuiltinFn::ExactExp,
+                        UnaryOp::Log => BuiltinFn::ExactLog,
+                        UnaryOp::Sin => BuiltinFn::ExactSin,
+                        _ => BuiltinFn::ExactCos,
+                    };
+                    call(exact, vec![x])
+                }
                 other => self.term(other, out)?,
             },
             Term::Unary { op, arg } => {

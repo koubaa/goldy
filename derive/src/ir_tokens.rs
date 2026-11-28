@@ -374,6 +374,11 @@ fn builtin_fn(func: BuiltinFn) -> TokenStream {
         BuiltinFn::ExactSub => quote! { ExactSub },
         BuiltinFn::ExactMul => quote! { ExactMul },
         BuiltinFn::ExactDiv => quote! { ExactDiv },
+        BuiltinFn::ExactSqrt => quote! { ExactSqrt },
+        BuiltinFn::ExactExp => quote! { ExactExp },
+        BuiltinFn::ExactLog => quote! { ExactLog },
+        BuiltinFn::ExactSin => quote! { ExactSin },
+        BuiltinFn::ExactCos => quote! { ExactCos },
         BuiltinFn::AsFloat => quote! { AsFloat },
     };
     quote! { ::goldy::kernel::ir::BuiltinFn::#variant }

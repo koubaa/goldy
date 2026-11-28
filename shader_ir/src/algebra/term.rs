@@ -36,7 +36,8 @@ pub enum UnaryOp {
     Sigmoid,
     /// The argument's value, rounded to f32 on its own: a product here does not
     /// contract with the operation that reads it, as when it was stored between them,
-    /// and a quotient stays a division, as when its divisor was only known at run time.
+    /// a quotient stays a division, as when its divisor was only known at run time,
+    /// and a function of a function is not simplified, as `log(exp(x))` into `x`.
     Round,
 }
 

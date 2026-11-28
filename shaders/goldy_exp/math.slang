@@ -159,6 +159,100 @@ public float goldy_exact_div(float a, float b) {
     }
 }
 
+/// `sqrt(x)` computed on its own: the device must not simplify it with the function
+/// or operation that reads it. `goldy_exact_exp`, `goldy_exact_log`, `goldy_exact_sin`
+/// and `goldy_exact_cos` do the same for their functions, so `log(exp(x))` stays two
+/// functions rather than `x`.
+public float goldy_exact_sqrt(float x) {
+    __target_switch
+    {
+    case spirv:
+        return spirv_asm
+        {
+            %r:$$float = OpExtInst glsl450 Sqrt $x;
+            OpDecorate %r NoContraction;
+            result:$$float = OpCopyObject %r
+        };
+    case hlsl:
+        precise float r = sqrt(x);
+        return r;
+    default:
+        return sqrt(x);
+    }
+}
+
+public float goldy_exact_exp(float x) {
+    __target_switch
+    {
+    case spirv:
+        return spirv_asm
+        {
+            %r:$$float = OpExtInst glsl450 Exp $x;
+            OpDecorate %r NoContraction;
+            result:$$float = OpCopyObject %r
+        };
+    case hlsl:
+        precise float r = exp(x);
+        return r;
+    default:
+        return exp(x);
+    }
+}
+
+public float goldy_exact_log(float x) {
+    __target_switch
+    {
+    case spirv:
+        return spirv_asm
+        {
+            %r:$$float = OpExtInst glsl450 Log $x;
+            OpDecorate %r NoContraction;
+            result:$$float = OpCopyObject %r
+        };
+    case hlsl:
+        precise float r = log(x);
+        return r;
+    default:
+        return log(x);
+    }
+}
+
+public float goldy_exact_sin(float x) {
+    __target_switch
+    {
+    case spirv:
+        return spirv_asm
+        {
+            %r:$$float = OpExtInst glsl450 Sin $x;
+            OpDecorate %r NoContraction;
+            result:$$float = OpCopyObject %r
+        };
+    case hlsl:
+        precise float r = sin(x);
+        return r;
+    default:
+        return sin(x);
+    }
+}
+
+public float goldy_exact_cos(float x) {
+    __target_switch
+    {
+    case spirv:
+        return spirv_asm
+        {
+            %r:$$float = OpExtInst glsl450 Cos $x;
+            OpDecorate %r NoContraction;
+            result:$$float = OpCopyObject %r
+        };
+    case hlsl:
+        precise float r = cos(x);
+        return r;
+    default:
+        return cos(x);
+    }
+}
+
 // Positive modulo — HLSL fmod returns negative for negative inputs
 public float positive_mod(float x, float m) {
     return fmod(fmod(x, m) + m, m);
