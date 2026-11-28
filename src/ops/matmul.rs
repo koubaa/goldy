@@ -869,7 +869,7 @@ impl<'a> MatMulBuilder<'a> {
                 (&c.operand, c.parcel?),
             ];
             let ids = match fallback {
-                MatMulFallback::GemvIndexed => self
+                MatMulFallback::GemvIndexed | MatMulFallback::GemvBf16 if self.desc.index.is_some() => self
                     .extras
                     .first()
                     .and_then(|extra| extra.parcel.map(|parcel| (&extra.operand, parcel))),

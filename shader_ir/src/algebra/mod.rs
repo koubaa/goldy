@@ -48,6 +48,8 @@ mod term;
 #[cfg(test)]
 mod compose_tests;
 #[cfg(test)]
+mod encoding_tests;
+#[cfg(test)]
 mod op_tests;
 #[cfg(test)]
 mod tests;
@@ -58,7 +60,7 @@ pub use cost::Estimate;
 pub use graph::{Contracted, Edge, Graph, GraphError, SharedFactor, Structure};
 pub use interp::{Environment, EvalError};
 pub use op::{Contraction, Expanded, Factor, Map, Op, OpError, OpKind, Operand, Params, Reduction};
-pub use region::{Definition, ParcelId, Region, RegionError, Role, Storage, Value};
+pub use region::{Definition, Encoding, ParcelId, Region, RegionError, Role, Storage, Value};
 pub use rewrite::{Exactness, Law, RewriteError};
 pub use schedule::{
     contracted_output, lower, lower_graph, lower_graph_relaxed, lower_on, lower_with, ContractionPrecision, Exchange,

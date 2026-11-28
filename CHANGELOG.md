@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **BF16 products fuse** — a storage access in the tensor algebra names how its
+  elements are encoded: one f32 per word, or two BF16 halves per word with the even
+  element in the low half. A BF16 matrix-vector product, its indexed form over one slab
+  index, and a BF16 matrix product without transposes lift as contractions over the
+  encoded weight, so automatic fusion composes them with neighbouring algebra as it
+  composes the f32 products. Each read widens its half into an f32, so a fused region
+  keeps the recorded bits. Outputs are f32; a value written as f32 and read as halves
+  in the same kernel, or a parcel read in both encodings, is not fused. The interpreter
+  reads encoded storage the same way, and the cost model counts the widening and the
+  halved bytes.
+
 - **`max_reduce_into` / `min_reduce_into`** — the `_into` forms of the max and min
   reductions, with or without the reduced axis, so a description can reduce into its
   own scratch. Entries holding a reduction's identity (such as `-1e30` for a max next

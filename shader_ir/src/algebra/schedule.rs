@@ -19,7 +19,7 @@
 use super::affine::{Affine, IndexParam, IndexVar, Sym};
 use super::cost::{self, Estimate};
 use super::graph::Graph;
-use super::region::{ParcelId, Region, RegionError, Role, Storage};
+use super::region::{Encoding, ParcelId, Region, RegionError, Role, Storage};
 use super::term::{BinaryOp, CmpOp, ReduceOp, ReduceOrder, ScalarParam, Term, UnaryOp, ValueId};
 use crate::{
     BinOp, BuiltinFn, BuiltinMask, ElementType, Expr, KernelParam, ScalarType, ShaderKernel, SourceMap, Stmt,
@@ -235,6 +235,10 @@ pub enum LowerError {
     Contraction {
         output: String,
     },
+    /// A parcel is read in two encodings, or written and read in another encoding.
+    Encoding {
+        value: String,
+    },
 }
 
 impl fmt::Display for LowerError {
@@ -261,6 +265,12 @@ impl fmt::Display for LowerError {
             }
             LowerError::Contraction { output } => {
                 write!(f, "the device may contract `{output}` unlike the recorded kernels")
+            }
+            LowerError::Encoding { value } => {
+                write!(
+                    f,
+                    "`{value}` holds its parcel in an encoding another access does not share"
+                )
             }
         }
     }
@@ -619,6 +629,20 @@ impl Prepared {
             .expect("validated")
     }
 
+    /// Operations beyond the load that reading an element of `value` takes: the
+    /// word's index, the half's shift, and moving it into an f32.
+    pub(super) fn decode_ops(&self, value: ValueId) -> u64 {
+        match self
+            .region
+            .value(value)
+            .and_then(|v| v.storage.as_ref())
+            .map(|s| s.encoding)
+        {
+            Some(Encoding::Bf16) => 4,
+            _ => 0,
+        }
+    }
+
     fn order_error(&self) -> LowerError {
         LowerError::Order {
             output: self.name(self.bodies[0].0).to_string(),
@@ -634,7 +658,7 @@ impl Prepared {
     /// outputs on one location, and no read of a location another thread writes.
     fn check(&self) -> Result<(), LowerError> {
         let shape = |id: ValueId| self.region.value(id).expect("live").shape.clone();
-        let interval = |id: ValueId| self.storage(id).interval(&shape(id), &|p| self.param_range(p));
+        let interval = |id: ValueId| self.storage(id).words(&shape(id), &|p| self.param_range(p));
         for (k, &(o, _)) in self.bodies.iter().enumerate() {
             if !self.storage(o).injective(&shape(o)) {
                 return Err(LowerError::NotInjective {
@@ -675,10 +699,14 @@ impl Prepared {
                             Sym::Index(_) => ranges.get(&s).copied(),
                         })
                         .expect("validated reads are bounded");
+                    let per_word = storage.encoding.per_word();
+                    let (lo, hi) = (lo.div_euclid(per_word), hi.div_euclid(per_word));
                     for (m, ((o, _), at)) in self.bodies.iter().zip(&self.at).enumerate() {
                         let written = self.storage(*o);
                         // Only a thread of the same part writes the element it reads.
-                        let own = self.part_of[m] == k && written.element(at) == element;
+                        let own = self.part_of[m] == k
+                            && written.encoding == storage.encoding
+                            && written.element(at) == element;
                         if written.parcel != storage.parcel || own {
                             continue;
                         }
@@ -712,7 +740,7 @@ impl Prepared {
             let spanned = storage
                 .interval(&value.shape, &|p| self.param_range(p))
                 .map_or(elements, |(lo, hi)| (hi - lo + 1).max(0) as u64);
-            bytes += 4 * elements.min(spanned);
+            bytes += storage.encoding.bytes() * elements.min(spanned);
         }
         bytes
     }
@@ -741,11 +769,16 @@ impl Prepared {
             if value.role == Role::Temporary || (value.role == Role::Input && self.region.readers(id) == 0) {
                 continue;
             }
-            note(
-                value.storage.as_ref().expect("validated").parcel,
-                value.role == Role::Output,
-                ElementType::F32,
-            );
+            let storage = value.storage.as_ref().expect("validated");
+            let ty = match storage.encoding {
+                Encoding::F32 => ElementType::F32,
+                Encoding::Bf16 => ElementType::U32,
+            };
+            if !note(storage.parcel, value.role == Role::Output, ty) {
+                return Err(LowerError::Encoding {
+                    value: value.name.clone(),
+                });
+            }
         }
         for (p, source) in sources.iter().enumerate() {
             if !note(source.parcel, false, source.element_type) {
@@ -856,6 +889,7 @@ impl Prepared {
     /// of an element, and its outputs. A value computed once is counted once, and
     /// `computed` values, which another stage of the kernel provides, not at all.
     pub(super) fn estimate(&self, k: usize, lanes: Option<u32>, hoisted: &[Term], computed: &[&Term]) -> Estimate {
+        let decode = &|value| self.decode_ops(value);
         let part = &self.parts[k];
         let mut known: Vec<&Term> = computed.to_vec();
         let mut chained = Vec::new();
@@ -866,9 +900,9 @@ impl Prepared {
         known.extend(chained.iter().map(|slot| &slot.term));
         let (mut serial, mut loads, mut per_thread) = (0, 0, 0);
         for term in hoisted {
-            serial += cost::serial(term, &known);
+            serial += cost::serial(term, &known, decode);
             loads += cost::loads(term, &known);
-            per_thread += cost::ops(term, &known);
+            per_thread += cost::ops(term, &known, decode);
             known.push(term);
         }
         if let Some(lanes) = lanes {
@@ -883,9 +917,14 @@ impl Prepared {
                     Term::Reduce { body, .. } => &**body,
                     _ => unreachable!("only reductions are grouped"),
                 });
-                serial += steps * (1 + bodies.clone().map(|b| cost::serial(b, &known)).max().unwrap_or(0));
+                serial += steps
+                    * (1 + bodies
+                        .clone()
+                        .map(|b| cost::serial(b, &known, decode))
+                        .max()
+                        .unwrap_or(0));
                 loads += steps * bodies.clone().map(|b| cost::loads(b, &known)).max().unwrap_or(0);
-                per_thread += steps * bodies.map(|b| 1 + cost::ops(b, &known)).sum::<u64>();
+                per_thread += steps * bodies.map(|b| 1 + cost::ops(b, &known, decode)).sum::<u64>();
             }
             if !groups.is_empty() {
                 serial += u64::from(lanes.max(1).ilog2());
@@ -903,7 +942,7 @@ impl Prepared {
             let tree = u64::from(lanes.max(2).ilog2());
             for slot in &chained {
                 let chunks = u64::from(slot.extent).div_ceil(wave).max(1);
-                let per_thread = cost::serial(&slot.term, &[]).div_ceil(u64::from(lanes));
+                let per_thread = cost::serial(&slot.term, &[], decode).div_ceil(u64::from(lanes));
                 serial += chunks * per_thread;
                 loads += chunks * cost::loads(&slot.term, &[]).div_ceil(u64::from(lanes));
                 // Scratch write, the lane tree, and the store, once per chunk.
@@ -915,13 +954,13 @@ impl Prepared {
         let groups = part.elements().div_ceil(u64::from(per_group.max(1))).max(1);
         for slot in &chained {
             // Every workgroup recomputes the vector.
-            work += groups * u64::from(slot.extent) * cost::ops(&slot.term, &[]);
+            work += groups * u64::from(slot.extent) * cost::ops(&slot.term, &[], decode);
         }
         for &n in &part.outputs {
             let body = &self.bodies[n].1;
-            serial += cost::serial(body, &known) + 1;
+            serial += cost::serial(body, &known, decode) + 1;
             loads += cost::loads(body, &known);
-            work += part.elements() * (cost::ops(body, &known) + 1);
+            work += part.elements() * (cost::ops(body, &known, decode) + 1);
             known.extend(top_reductions(body));
         }
         Estimate {
@@ -1826,9 +1865,26 @@ impl Emit<'_> {
                     .value(*value)
                     .and_then(|v| v.storage.as_ref())
                     .expect("after substitution every read is of an input");
-                let load = Expr::Index {
-                    base: Box::new(var(&parcel_name(storage.parcel))),
-                    index: Box::new(cast(self.affine(&storage.element(index))?, "uint")),
+                let element = cast(self.affine(&storage.element(index))?, "uint");
+                let load = match storage.encoding {
+                    Encoding::F32 => Expr::Index {
+                        base: Box::new(var(&parcel_name(storage.parcel))),
+                        index: Box::new(element),
+                    },
+                    // The word's half `e & 1` moved into the top of an f32.
+                    Encoding::Bf16 => {
+                        let word = Expr::Index {
+                            base: Box::new(var(&parcel_name(storage.parcel))),
+                            index: Box::new(bin(BinOp::Shr, element.clone(), Expr::LitU32(1))),
+                        };
+                        let shift = bin(
+                            BinOp::Mul,
+                            bin(BinOp::BitAnd, element, Expr::LitU32(1)),
+                            Expr::LitU32(16),
+                        );
+                        let half = bin(BinOp::Shr, word, shift);
+                        call(BuiltinFn::AsFloat, vec![bin(BinOp::Shl, half, Expr::LitU32(16))])
+                    }
                 };
                 let depth = self.depth;
                 let Some((_, loads)) = self.loads.as_mut().filter(|(d, _)| *d == depth) else {
