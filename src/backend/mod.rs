@@ -1958,6 +1958,11 @@ pub(crate) trait GpuBackend:
         u32::MAX
     }
 
+    /// Narrow every storage descriptor of `device` to at most `bytes`, below the
+    /// adapter's [`crate::RuntimeCapabilities::storage_binding_range`]. Backends whose
+    /// descriptors carry no range ignore it.
+    fn limit_storage_binding_range(&mut self, _device: DeviceHandle, _bytes: u64) {}
+
     /// Maximum concurrent submission contexts this device can create.
     ///
     /// Vulkan pre-allocates a fixed compute-queue pool at device create; DX12/Metal

@@ -1088,6 +1088,33 @@ fn bf16_matvec_promotes_inside_the_dot() {
     assert_eq!(got, vec![3.0, 8.0], "{got:?}");
 }
 
+/// The recording binds only what its caller holds: the kernels may go first.
+#[test]
+fn bf16_matvec_outlives_its_kernels() {
+    let _gpu = gpu_lock();
+    let device = runtime();
+    let ctx = submission::submission_context(&device);
+    let weight = Tensor::from_bytes(
+        &device,
+        TensorShape::matrix(2, 2),
+        TensorDType::BF16,
+        &bf16_bytes(&[1.0, 0.0, 0.0, 2.0]),
+    )
+    .unwrap();
+    let x = Tensor::from_f32(&device, TensorShape::vector(2), &[3.0, 4.0]).unwrap();
+    let out = Tensor::zeros(&device, TensorShape::vector(2), TensorDType::F32).unwrap();
+    let mut scheme = Scheme::new(&ctx);
+    {
+        let kernels = TensorKernels::new(&device).unwrap();
+        kernels
+            .recorder(&mut scheme)
+            .matmul_bf16_into("bf16", weight.view(), x.view(), out.view())
+            .unwrap();
+    }
+    let got = read_f32(&mut scheme, out.buffer());
+    assert_eq!(got, vec![3.0, 8.0], "{got:?}");
+}
+
 /// What an output holds outside the view a product writes.
 const UNTOUCHED: f32 = 0.5;
 

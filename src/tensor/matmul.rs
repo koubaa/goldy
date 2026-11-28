@@ -268,6 +268,11 @@ impl<'a> TensorRecorder<'a> {
                 "matmul_bf16: x is [k] or [k, n] and out matches weight @ x".into(),
             ));
         }
+        if let Some(per) = self.rows_per_window(weight)? {
+            return self.split_rows(label, weight, out, per, |r, label, weight, out| {
+                r.matmul_bf16_into(label, weight, x, out)
+            });
+        }
         let n = if x.shape().rank() == 1 { 1 } else { x.shape().dim(1)? };
         let mut desc = MatMulDesc::gemm(rows, n, k);
         desc.dtype = MatMulDType::BF16;
@@ -277,11 +282,10 @@ impl<'a> TensorRecorder<'a> {
             .a(&weight.backing(), MatMulView::offset(weight.storage_offset()))
             .b(&x.backing(), MatMulView::offset(x.storage_offset()))
             .out(&out.backing(), MatMulView::offset(out.storage_offset()));
-        // The GEMV binds an index vector it does not read without slabs.
+        // The GEMV binds an index vector it does not read without slabs. The weight
+        // stands in for it, so the recording holds nothing the caller does not.
         if n == 1 {
-            builder
-                .extra(self.kernels.unit_u32.buffer(), MatMulView::packed())
-                .record();
+            builder.extra(&weight.backing(), MatMulView::packed()).record();
         } else {
             builder.record();
         }
@@ -415,6 +419,45 @@ impl<'a> TensorRecorder<'a> {
         Ok(())
     }
 
+    /// Rows of the row-major `weight` per product, when its rows do not fit one storage
+    /// window of its buffer. Each product then binds the window that holds its rows.
+    fn rows_per_window(&self, weight: TensorView<'_>) -> Result<Option<u32>, GoldyError> {
+        if weight.try_buffer().is_none() || weight.window().is_ok() {
+            return Ok(None);
+        }
+        let row_bytes = u64::try_from(weight.layout().strides()[0]).unwrap_or(0) * weight.dtype().size_bytes() as u64;
+        let stride = crate::buffer::window_stride(self.kernels.runtime.storage_binding_range());
+        match u32::try_from(stride / row_bytes.max(1)) {
+            Ok(0) => Err(GoldyError::Validation(format!(
+                "matmul: a {row_bytes}-byte row is wider than half the storage binding range"
+            ))),
+            Ok(per) => Ok(Some(per)),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// Record `product` over runs of `per` rows of `weight` and of `out`.
+    fn split_rows(
+        &mut self,
+        label: &str,
+        weight: TensorView<'_>,
+        out: TensorView<'_>,
+        per: u32,
+        mut product: impl FnMut(&mut Self, &str, TensorView<'_>, TensorView<'_>) -> Result<(), GoldyError>,
+    ) -> Result<(), GoldyError> {
+        let rows = weight.shape().dim(0)?;
+        for first in (0..rows).step_by(per as usize) {
+            let len = per.min(rows - first);
+            product(
+                self,
+                &format!("{label}/rows{first}"),
+                weight.narrow(0, first, len)?,
+                out.narrow(0, first, len)?,
+            )?;
+        }
+        Ok(())
+    }
+
     fn matmul_semantic(
         &mut self,
         label: &str,
@@ -422,6 +465,13 @@ impl<'a> TensorRecorder<'a> {
         b: TensorView<'_>,
         out: TensorView<'_>,
     ) -> Result<(), GoldyError> {
+        if a.shape().rank() == 2 && a.layout().strides()[1] == 1 {
+            if let Some(per) = self.rows_per_window(a)? {
+                return self.split_rows(label, a, out, per, |r, label, a, out| {
+                    r.matmul_semantic(label, a, b, out)
+                });
+            }
+        }
         let g = gemm_views(a, b)?;
         let desc = {
             let mut d = MatMulDesc::gemm(g.m, g.n, g.k);

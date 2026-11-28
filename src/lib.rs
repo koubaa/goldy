@@ -233,10 +233,10 @@ pub mod test_support {
         scheme.semantic_region_models(buffers)
     }
 
-    /// How many fused kernels this runtime has started compiling. A cache hit
-    /// does not increment it.
+    /// How many fused kernels the live contexts on this runtime have started
+    /// compiling. A cache hit does not increment it.
     pub fn fusion_compiles_started(runtime: &Runtime) -> u64 {
-        runtime.inner.fusion_compiles.lock().started()
+        runtime.shared_kernels().fusion_compiles.lock().started()
     }
 
     pub fn mock_runtime() -> Arc<Runtime> {

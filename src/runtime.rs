@@ -39,7 +39,7 @@ use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 /// Unique ID generator for temp directories
 static REGISTRY_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -255,7 +255,17 @@ pub struct RuntimeDescriptor {
     /// `GOLDY_PARTITION_SPLIT` overrides this when it parses as `none`, `barrier`,
     /// `overlap`, or `overlap:<head>,<growth>`. An unrecognized value is logged and ignored.
     pub compute_partition_split: Option<ComputePartitionSplit>,
+
+    /// Bytes one storage binding may address, when below the adapter's
+    /// [`RuntimeCapabilities::storage_binding_range`]. At least 4096.
+    ///
+    /// Buffers larger than the effective range bind through windows of it, so a
+    /// small value runs those paths on any adapter.
+    pub storage_binding_range: Option<u64>,
 }
+
+/// The smallest [`RuntimeDescriptor::storage_binding_range`].
+const MIN_STORAGE_BINDING_RANGE: u64 = 4096;
 
 pub(crate) struct AdapterInner {
     backend: Arc<Mutex<Box<dyn GpuBackend>>>,
@@ -292,9 +302,19 @@ impl Adapter {
     pub fn request_runtime(&self, desc: &RuntimeDescriptor) -> Result<Runtime> {
         let compute_partition_split =
             resolve_compute_partition_split(self.inner.caps.compute_partition_split, desc.compute_partition_split);
+        let storage_binding_range = match desc.storage_binding_range {
+            Some(bytes) if bytes < MIN_STORAGE_BINDING_RANGE => {
+                anyhow::bail!("storage_binding_range {bytes} is below {MIN_STORAGE_BINDING_RANGE} bytes")
+            }
+            Some(bytes) => bytes.min(self.inner.caps.storage_binding_range),
+            None => self.inner.caps.storage_binding_range,
+        };
         tracing::debug!(adapter_id = self.inner.info.id, "Creating device for adapter");
         let mut backend = self.inner.backend.lock().unwrap();
         let handle = backend.create_device(self.inner.info.id)?;
+        if storage_binding_range < self.inner.caps.storage_binding_range {
+            backend.limit_storage_binding_range(handle, storage_binding_range);
+        }
         let validation = backend.validation();
 
         #[cfg(all(feature = "dx12", target_os = "windows"))]
@@ -328,10 +348,10 @@ impl Adapter {
                 bookkeeping: Arc::new(crate::parcel::PoolBookkeeping::new()),
                 owns_backend_device: true,
                 slang: Arc::new(OnceLock::new()),
-                stdlib_matmul: Mutex::default(),
+                shared_kernels: Arc::default(),
                 validation,
                 compute_partition_split,
-                fusion_compiles: crate::fusion_plan::new_compile_cache(),
+                storage_binding_range,
             }),
         })
     }
@@ -541,6 +561,13 @@ pub struct RuntimeCapabilities {
     /// whatever this exposes, so fused results stay bit-identical to the recorded
     /// dispatches. Unknown devices report [`crate::FpContraction::Anywhere`].
     pub fp_contraction: crate::FpContraction,
+
+    /// Bytes one storage-buffer binding may address (Vulkan `maxStorageBufferRange`).
+    /// `u64::MAX` where bindings are unbounded.
+    ///
+    /// A larger buffer binds through windows of this range; see
+    /// [`Runtime::storage_binding_range`].
+    pub storage_binding_range: u64,
 }
 
 impl Default for RuntimeCapabilities {
@@ -571,6 +598,7 @@ impl Default for RuntimeCapabilities {
             subgroup_width: None,
             matrix_multiply: false,
             fp_contraction: crate::FpContraction::Anywhere,
+            storage_binding_range: u64::MAX,
         }
     }
 }
@@ -623,15 +651,48 @@ pub(crate) struct DeviceInner {
     pub(crate) owns_backend_device: bool,
     /// Frontend Slang session for compile-outside-mutex. Shared across device aliases.
     pub(crate) slang: Arc<OnceLock<Arc<SlangCompiler>>>,
-    /// Lazily compiled stdlib MatMul kernels, indexed by [`crate::ops::matmul::MatMulFallback`].
-    pub(crate) stdlib_matmul:
-        Mutex<[Option<Arc<crate::ops::matmul::StdlibMatMulPipelines>>; crate::ops::matmul::MatMulFallback::COUNT]>,
+    /// The contexts' [`SharedKernels`], held weakly. Shared across device aliases.
+    shared_kernels: Arc<Mutex<Weak<SharedKernels>>>,
     /// The backend's [`Validation`], read once so hot paths need not lock the backend.
     pub(crate) validation: Validation,
     /// Partition policy for this runtime. See [`resolve_compute_partition_split`].
     compute_partition_split: ComputePartitionSplit,
-    /// Fused-kernel compiles, shared by every scheme on this device.
-    pub(crate) fusion_compiles: std::sync::Arc<crate::fusion_plan::CompileCache>,
+    /// Bytes one storage binding addresses on this runtime. See [`Runtime::storage_binding_range`].
+    storage_binding_range: u64,
+}
+
+/// Kernels compiled once for every context on a runtime.
+///
+/// Each cached pipeline holds its runtime, so the runtime holds this only weakly:
+/// the contexts own it, and it drops with the last of them.
+#[derive(Default)]
+pub(crate) struct SharedKernels {
+    /// Fused-kernel compiles, shared by every scheme on this runtime.
+    pub(crate) fusion_compiles: Arc<crate::fusion_plan::CompileCache>,
+    /// Lazily compiled stdlib MatMul kernels, indexed by [`crate::ops::matmul::MatMulFallback`].
+    stdlib_matmul:
+        Mutex<[Option<Arc<crate::ops::matmul::StdlibMatMulPipelines>>; crate::ops::matmul::MatMulFallback::COUNT]>,
+}
+
+impl SharedKernels {
+    pub(crate) fn stdlib_matmul_f32(
+        &self,
+        runtime: &Runtime,
+        kind: crate::ops::matmul::MatMulFallback,
+        policy: crate::ArithmeticPolicy,
+    ) -> Result<Arc<crate::compute::ComputePipeline>, GoldyError> {
+        let index = kind as usize;
+        if let Some(kernel) = self.stdlib_matmul.lock().unwrap()[index].clone() {
+            return kernel.select(policy).map_err(GoldyError::Backend);
+        }
+        let kernel = Arc::new(crate::ops::matmul::prepare_stdlib(runtime, kind, policy).map_err(GoldyError::Backend)?);
+        let mut slots = self.stdlib_matmul.lock().unwrap();
+        if let Some(existing) = slots[index].as_ref() {
+            return existing.select(policy).map_err(GoldyError::Backend);
+        }
+        slots[index] = Some(Arc::clone(&kernel));
+        kernel.select(policy).map_err(GoldyError::Backend)
+    }
 }
 
 impl Clone for Runtime {
@@ -784,10 +845,10 @@ impl Runtime {
                 bookkeeping: Arc::new(crate::parcel::PoolBookkeeping::new()),
                 owns_backend_device: false,
                 slang: Arc::clone(&self.inner.slang),
-                stdlib_matmul: Mutex::default(),
+                shared_kernels: Arc::clone(&self.inner.shared_kernels),
                 validation: self.inner.validation,
                 compute_partition_split: self.inner.compute_partition_split,
-                fusion_compiles: Arc::clone(&self.inner.fusion_compiles),
+                storage_binding_range: self.inner.storage_binding_range,
             }),
         }
     }
@@ -975,22 +1036,14 @@ impl Runtime {
         self.inner.validation
     }
 
-    pub(crate) fn stdlib_matmul_f32(
-        &self,
-        kind: crate::ops::matmul::MatMulFallback,
-        policy: crate::ArithmeticPolicy,
-    ) -> Result<Arc<crate::compute::ComputePipeline>, GoldyError> {
-        let index = kind as usize;
-        if let Some(kernel) = self.inner.stdlib_matmul.lock().unwrap()[index].clone() {
-            return kernel.select(policy).map_err(GoldyError::Backend);
-        }
-        let kernel = Arc::new(crate::ops::matmul::prepare_stdlib(self, kind, policy).map_err(GoldyError::Backend)?);
-        let mut slots = self.inner.stdlib_matmul.lock().unwrap();
-        if let Some(existing) = slots[index].as_ref() {
-            return existing.select(policy).map_err(GoldyError::Backend);
-        }
-        slots[index] = Some(Arc::clone(&kernel));
-        kernel.select(policy).map_err(GoldyError::Backend)
+    /// The kernels every live context on this runtime shares; a new set when none is live.
+    pub(crate) fn shared_kernels(&self) -> Arc<SharedKernels> {
+        let mut slot = self.inner.shared_kernels.lock().unwrap();
+        slot.upgrade().unwrap_or_else(|| {
+            let kernels = Arc::new(SharedKernels::default());
+            *slot = Arc::downgrade(&kernels);
+            kernels
+        })
     }
 
     /// Check if the device is still valid.
@@ -1160,7 +1213,18 @@ impl Runtime {
     pub fn capabilities(&self) -> RuntimeCapabilities {
         let mut caps = self.inner.adapter.capabilities();
         caps.compute_partition_split = self.inner.compute_partition_split;
+        caps.storage_binding_range = self.inner.storage_binding_range;
         caps
+    }
+
+    /// Bytes one storage binding addresses on this runtime: the adapter's
+    /// [`RuntimeCapabilities::storage_binding_range`], or the smaller
+    /// [`RuntimeDescriptor::storage_binding_range`].
+    ///
+    /// A buffer larger than this binds through overlapping windows of it, each starting
+    /// half a range after the last, so any span of up to half the range has one.
+    pub fn storage_binding_range(&self) -> u64 {
+        self.inner.storage_binding_range
     }
 
     // --- Shader Library Management ---
@@ -1349,6 +1413,7 @@ impl Runtime {
         };
         let caps = backend.lock().unwrap().adapter_capabilities(adapter_info.id);
         let compute_partition_split = resolve_compute_partition_split(caps.compute_partition_split, None);
+        let storage_binding_range = caps.storage_binding_range;
         let adapter = Adapter {
             inner: Arc::new(AdapterInner {
                 backend: Arc::clone(&backend),
@@ -1374,10 +1439,10 @@ impl Runtime {
                 bookkeeping: Arc::new(crate::parcel::PoolBookkeeping::new()),
                 owns_backend_device: true,
                 slang: Arc::new(OnceLock::new()),
-                stdlib_matmul: Mutex::default(),
+                shared_kernels: Arc::default(),
                 validation,
                 compute_partition_split,
-                fusion_compiles: crate::fusion_plan::new_compile_cache(),
+                storage_binding_range,
             }),
         })
     }

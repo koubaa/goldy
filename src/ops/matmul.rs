@@ -811,6 +811,8 @@ pub(crate) struct BoundOperand {
     pub parcel: Option<crate::semantic_fusion::SiteParcel>,
     /// Set when the operand binds a scheme-local [`crate::Temporary`].
     pub temporary: Option<BoundTemporaryUse>,
+    /// The whole buffer behind the operand, which picks the window `slot` addresses.
+    pub storage: Option<crate::parcel::Parcel>,
 }
 
 impl<'a> MatMulBuilder<'a> {
@@ -899,26 +901,26 @@ impl<'a> MatMulBuilder<'a> {
             self.scheme.push_record_error(msg.to_string());
             return;
         }
-        let Some(a) = self.a else {
+        let Some(mut a) = self.a else {
             self.scheme
                 .push_record_error(format!("matmul `{}`: missing .a()", self.label));
             return;
         };
-        let Some(b) = self.b else {
+        let Some(mut b) = self.b else {
             self.scheme
                 .push_record_error(format!("matmul `{}`: missing .b()", self.label));
             return;
         };
-        let Some(c) = self.c else {
+        let Some(mut c) = self.c else {
             self.scheme
                 .push_record_error(format!("matmul `{}`: missing .out()", self.label));
             return;
         };
         let fallback = MatMulFallback::for_node(&self.desc, &a.operand, &b.operand, &c.operand);
         let operands = [
-            ("A", &a.operand, packed_leading_dim(&self.desc, OperandKind::A)),
-            ("B", &b.operand, packed_leading_dim(&self.desc, OperandKind::B)),
-            ("C", &c.operand, packed_leading_dim(&self.desc, OperandKind::C)),
+            ("A", a.operand, packed_leading_dim(&self.desc, OperandKind::A)),
+            ("B", b.operand, packed_leading_dim(&self.desc, OperandKind::B)),
+            ("C", c.operand, packed_leading_dim(&self.desc, OperandKind::C)),
         ];
         let stdlib_gemm_ok = self.desc.requires_stdlib_identity_epilogue()
             && operands.iter().all(|(_, op, packed)| op.leading_dim == *packed);
@@ -957,6 +959,10 @@ impl<'a> MatMulBuilder<'a> {
             }
         }
         if !native {
+            if let Err(err) = window_operands(&self.desc, &mut a, &mut b, &mut c, &mut self.extras) {
+                self.scheme.push_record_error(format!("matmul `{}`: {err}", self.label));
+                return;
+            }
             if let Err(err) = fallback_user_slots(&self.desc, fallback, &a.operand, &b.operand, &c.operand) {
                 self.scheme.push_record_error(format!("matmul `{}`: {err}", self.label));
                 return;
@@ -1014,7 +1020,7 @@ impl<'a> MatMulBuilder<'a> {
                 (&c.operand, c.parcel?),
             ];
             let ids = match fallback {
-                MatMulFallback::GemvIndexed => self
+                MatMulFallback::GemvIndexed | MatMulFallback::GemvBf16 if self.desc.index.is_some() => self
                     .extras
                     .first()
                     .and_then(|extra| extra.parcel.map(|parcel| (&extra.operand, parcel))),
@@ -1088,6 +1094,7 @@ fn bind_operand(
                 descriptor: descriptor_access,
                 byte_range,
             }),
+            storage: None,
         });
     }
     let (resource_identity, slot) = bindable.resolve(scheme, descriptor_access);
@@ -1112,9 +1119,10 @@ fn bind_operand(
     if leading_dim == 0 {
         return Err("matmul: leading dimension must be greater than zero".into());
     }
-    let parcel = bindable
-        .buffer_parcel()
-        .and_then(|p| crate::semantic_fusion::SiteParcel::of(&p))
+    let storage = bindable.buffer_parcel();
+    let parcel = storage
+        .as_ref()
+        .and_then(crate::semantic_fusion::SiteParcel::of)
         .filter(|p| {
             p.resource == crate::semantic_fusion::SiteResource::Buffer(buffer)
                 && (p.srv == Some(slot) || p.uav == Some(slot))
@@ -1129,7 +1137,92 @@ fn bind_operand(
         slot,
         parcel,
         temporary: None,
+        storage,
     })
+}
+
+/// Rebind each operand on a buffer past the storage binding range to the window holding
+/// the bytes the product touches, and count its offset from that window.
+fn window_operands(
+    desc: &MatMulDesc,
+    a: &mut BoundOperand,
+    b: &mut BoundOperand,
+    c: &mut BoundOperand,
+    extras: &mut [BoundOperand],
+) -> Result<(), String> {
+    use crate::types::ResourceAccess;
+    let dense = desc.dtype != MatMulDType::BlockScaled;
+    let a_rows = if desc.transpose_a {
+        (desc.k, desc.m)
+    } else {
+        (desc.m, desc.k)
+    };
+    let a_span = match desc.index {
+        None => Some(a_rows),
+        // Every slab a gather may read, as one more run of rows.
+        Some(index) => Some((
+            a_rows.0 + (index.slabs.saturating_sub(1) * index.slab_stride).div_ceil(a.operand.leading_dim.max(1)),
+            a_rows.1,
+        )),
+    };
+    let unindexed = desc.index.is_none();
+    let b_rows = if desc.transpose_b {
+        (desc.n, desc.k)
+    } else {
+        (desc.k, desc.n)
+    };
+    let c_access = if desc.beta == 0.0 {
+        ResourceAccess::Write
+    } else {
+        ResourceAccess::ReadWrite
+    };
+    let plain = dense && unindexed;
+    window_operand(
+        a,
+        desc.a_element_bytes(),
+        a_span.filter(|_| dense),
+        ResourceAccess::Read,
+    )?;
+    window_operand(b, 4, plain.then_some(b_rows), ResourceAccess::Read)?;
+    window_operand(c, 4, plain.then_some((desc.m, desc.n)), c_access)?;
+    // Only gathers and block-scaled products read their extras.
+    if !plain {
+        for extra in extras {
+            window_operand(extra, 4, None, ResourceAccess::Read)?;
+        }
+    }
+    Ok(())
+}
+
+/// `rows` are the operand's stored rows and columns, `leading_dim` apart. Without them the
+/// operand may touch anything from its offset to the end of its buffer.
+fn window_operand(
+    op: &mut BoundOperand,
+    elem_bytes: u64,
+    rows: Option<(u32, u32)>,
+    access: crate::types::ResourceAccess,
+) -> Result<(), String> {
+    let Some(storage) = op.storage.as_ref() else {
+        return Ok(());
+    };
+    let lo = op.operand.offset_elements * elem_bytes;
+    let hi = match rows {
+        Some((rows, cols)) => {
+            let span = u64::from(rows.max(1) - 1) * u64::from(op.operand.leading_dim) + u64::from(cols);
+            lo + span * elem_bytes
+        }
+        None => storage.byte_size().max(lo),
+    };
+    let window = storage.window(lo, hi).map_err(|e| format!("matmul: {e}"))?;
+    if window.base == 0 {
+        return Ok(());
+    }
+    op.slot = window
+        .resource_index(access)
+        .ok_or("matmul: the storage window has no descriptor for this access")?;
+    op.operand.offset_elements -= window.base / elem_bytes;
+    op.parcel = None;
+    Ok(())
 }
 
 pub(crate) struct StdlibMatMulPipelines {

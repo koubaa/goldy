@@ -5,7 +5,12 @@
 //! plans, such as a fusion planner choosing between a fused kernel and the dispatches
 //! it replaces, turns [`Estimate`]s into time with its own device model.
 
-use super::term::{Term, UnaryOp};
+use super::term::{Term, UnaryOp, ValueId};
+
+/// Operations a thread spends turning a loaded word into the element it reads, by the
+/// value read: zero for an f32, more for an element held in an [`Encoding`]
+/// (`super::region::Encoding`) that shares its word.
+pub(super) type Decode<'a> = &'a dyn Fn(ValueId) -> u64;
 
 /// Device-independent counts for one kernel.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -30,41 +35,41 @@ pub struct Estimate {
 
 /// Operations one evaluation of `term` executes; subterms alpha-equal to one of
 /// `known` are already in registers and cost nothing.
-pub(super) fn ops(term: &Term, known: &[&Term]) -> u64 {
+pub(super) fn ops(term: &Term, known: &[&Term], decode: Decode) -> u64 {
     if is_known(term, known) {
         return 0;
     }
     match term {
         Term::Lit(_) | Term::Scalar(_) | Term::IndexValue(_) => 0,
-        Term::Read { .. } => 1,
+        Term::Read { value, .. } => 1 + decode(*value),
         Term::Unary {
             op: UnaryOp::Round,
             arg,
-        } => ops(arg, known),
-        Term::Unary { arg, .. } => 1 + ops(arg, known),
-        Term::Binary { lhs, rhs, .. } => 1 + ops(lhs, known) + ops(rhs, known),
-        Term::Select { then, otherwise, .. } => 1 + ops(then, known).max(ops(otherwise, known)),
-        Term::Reduce { extent, body, .. } => u64::from(*extent) * (1 + ops(body, known)),
+        } => ops(arg, known, decode),
+        Term::Unary { arg, .. } => 1 + ops(arg, known, decode),
+        Term::Binary { lhs, rhs, .. } => 1 + ops(lhs, known, decode) + ops(rhs, known, decode),
+        Term::Select { then, otherwise, .. } => 1 + ops(then, known, decode).max(ops(otherwise, known, decode)),
+        Term::Reduce { extent, body, .. } => u64::from(*extent) * (1 + ops(body, known, decode)),
     }
 }
 
 /// Dependent steps of one evaluation of `term`: operands evaluate independently, and
 /// a reduction's iterations one after another.
-pub(super) fn serial(term: &Term, known: &[&Term]) -> u64 {
+pub(super) fn serial(term: &Term, known: &[&Term], decode: Decode) -> u64 {
     if is_known(term, known) {
         return 0;
     }
     match term {
         Term::Lit(_) | Term::Scalar(_) | Term::IndexValue(_) => 0,
-        Term::Read { .. } => 1,
+        Term::Read { value, .. } => 1 + decode(*value),
         Term::Unary {
             op: UnaryOp::Round,
             arg,
-        } => serial(arg, known),
-        Term::Unary { arg, .. } => 1 + serial(arg, known),
-        Term::Binary { lhs, rhs, .. } => 1 + serial(lhs, known).max(serial(rhs, known)),
-        Term::Select { then, otherwise, .. } => 1 + serial(then, known).max(serial(otherwise, known)),
-        Term::Reduce { extent, body, .. } => u64::from(*extent) * (1 + serial(body, known)),
+        } => serial(arg, known, decode),
+        Term::Unary { arg, .. } => 1 + serial(arg, known, decode),
+        Term::Binary { lhs, rhs, .. } => 1 + serial(lhs, known, decode).max(serial(rhs, known, decode)),
+        Term::Select { then, otherwise, .. } => 1 + serial(then, known, decode).max(serial(otherwise, known, decode)),
+        Term::Reduce { extent, body, .. } => u64::from(*extent) * (1 + serial(body, known, decode)),
     }
 }
 

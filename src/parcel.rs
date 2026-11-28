@@ -406,6 +406,19 @@ impl Parcel {
         }
     }
 
+    /// The descriptors that address bytes `[lo, hi)` of a whole-buffer parcel; see
+    /// [`crate::buffer::Allocation::window`]. Other parcels bind whole.
+    pub(crate) fn window(&self, lo: u64, hi: u64) -> anyhow::Result<crate::buffer::StorageWindow> {
+        match &self.backing {
+            ParcelBacking::WholeBuffer(b) => b.window(lo, hi),
+            _ => Ok(crate::buffer::StorageWindow {
+                srv: self.resource_index(ResourceAccess::Read),
+                uav: self.resource_index(ResourceAccess::Write),
+                base: 0,
+            }),
+        }
+    }
+
     /// Opaque typed resource descriptor identity for validation and retention checks.
     ///
     /// The raw heap index behind this handle is crate-private; compare handles for

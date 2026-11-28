@@ -1018,7 +1018,7 @@ impl Scheme {
             stats: ReplayStats::default(),
             specialization: crate::specialization::SchemePredictor::new(),
             fusion: crate::fusion_plan::FusionPlanner::new(
-                Arc::clone(&ctx.runtime().inner.fusion_compiles),
+                Arc::clone(&ctx.shared_kernels().fusion_compiles),
                 ctx.runtime().fusion_resource_limit(),
             ),
             automatic_fusion: None,
@@ -3069,7 +3069,10 @@ impl Scheme {
             if !self.desc.ir.nodes.iter().any(pending) {
                 continue;
             }
-            let pipeline = self.ctx.runtime().stdlib_matmul_f32(kind, self.arithmetic_policy())?;
+            let pipeline =
+                self.ctx
+                    .shared_kernels()
+                    .stdlib_matmul_f32(self.ctx.runtime(), kind, self.arithmetic_policy())?;
             let handle = pipeline.handle;
             self.intern_compute_pipeline(&pipeline);
             for node in &mut self.desc.ir.nodes {
@@ -10178,6 +10181,27 @@ mod fusion_plan_tests {
     }
 
     #[test]
+    fn a_compiled_fusion_does_not_outlive_its_runtime() {
+        let _pins = pins(false);
+        let device = mock_runtime();
+        let runtime = Arc::downgrade(&device.inner);
+        {
+            let k = kernels(&device);
+            let p = parcels(&device, 3);
+            let ctx = device.create_context().unwrap();
+            let mut scheme = fusing(&ctx);
+            record_chain(&mut scheme, &k, &p);
+            frames(&mut scheme, 3);
+            assert_eq!(statuses(&scheme), [FusionRegionStatus::Promoted]);
+        }
+        drop(device);
+        assert!(
+            runtime.upgrade().is_none(),
+            "the cached fused pipeline holds its runtime"
+        );
+    }
+
+    #[test]
     fn a_failed_compile_keeps_the_recorded_dispatches() {
         let _pins = pins(false);
         let _fault = FusionCompileFault::install();
@@ -10218,7 +10242,7 @@ mod fusion_plan_tests {
         assert_eq!(scheme.executed_node_count(), 3, "recording drops the plan at once");
         assert_eq!(scheme.replay_stats().fusion_fallbacks, 1);
 
-        let started = device.inner.fusion_compiles.lock().started();
+        let started = ctx.shared_kernels().fusion_compiles.lock().started();
         frame(&mut scheme);
         assert_eq!(scheme.executed_node_count(), 3, "settling");
         frame(&mut scheme);
@@ -10226,7 +10250,7 @@ mod fusion_plan_tests {
         frame(&mut scheme);
         assert_eq!(scheme.executed_node_count(), 2, "and promotes on the next submit");
         assert_eq!(
-            device.inner.fusion_compiles.lock().started(),
+            ctx.shared_kernels().fusion_compiles.lock().started(),
             started,
             "the cached chain does not compile again"
         );

@@ -34,49 +34,56 @@ set(GOLDY_EXAMPLES triangle triangle_headless compute_simple game_of_life)
 
 # Platform-specific shared library handling for all examples
 if(GOLDY_FFI_LIB)
+    set(GOLDY_EXAMPLES_RUNTIME_LIBS ${SLANG_LIBS})
     foreach(example IN LISTS GOLDY_EXAMPLES)
-        if(WIN32)
-            if(GOLDY_FFI_DLL)
-                add_custom_command(TARGET ${example} POST_BUILD
-                    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                        "${GOLDY_FFI_DLL}"
-                        "$<TARGET_FILE_DIR:${example}>"
-                    COMMENT "Copying goldy_ffi.dll to output directory"
-                )
-            endif()
-        elseif(APPLE)
+        if(APPLE)
             set_target_properties(${example} PROPERTIES
                 BUILD_RPATH "${CMAKE_CURRENT_SOURCE_DIR}/../../target/release;${CMAKE_CURRENT_SOURCE_DIR}/../../target/debug"
                 INSTALL_RPATH "@executable_path/../lib;@executable_path"
             )
-            add_custom_command(TARGET ${example} POST_BUILD
-                COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                    "${GOLDY_FFI_LIB}"
-                    "$<TARGET_FILE_DIR:${example}>"
-                COMMENT "Copying libgoldy_ffi.dylib to output directory"
-            )
-        else()
+        elseif(NOT WIN32)
             set_target_properties(${example} PROPERTIES
                 BUILD_RPATH "${CMAKE_CURRENT_SOURCE_DIR}/../../target/release;${CMAKE_CURRENT_SOURCE_DIR}/../../target/debug"
                 INSTALL_RPATH "$ORIGIN/../lib:$ORIGIN"
             )
-            add_custom_command(TARGET ${example} POST_BUILD
-                COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                    "${GOLDY_FFI_LIB}"
-                    "$<TARGET_FILE_DIR:${example}>"
-                COMMENT "Copying libgoldy_ffi.so to output directory"
-            )
-        endif()
-
-        if(SLANG_LIBS)
-            foreach(slang_lib IN LISTS SLANG_LIBS)
-                add_custom_command(TARGET ${example} POST_BUILD
-                    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                        "${slang_lib}"
-                        "$<TARGET_FILE_DIR:${example}>"
-                    COMMENT "Copying Slang library to output directory"
-                )
-            endforeach()
         endif()
     endforeach()
+    if(WIN32)
+        if(GOLDY_FFI_DLL)
+            list(PREPEND GOLDY_EXAMPLES_RUNTIME_LIBS "${GOLDY_FFI_DLL}")
+        endif()
+    else()
+        list(PREPEND GOLDY_EXAMPLES_RUNTIME_LIBS "${GOLDY_FFI_LIB}")
+    endif()
+
+    # The examples share one output directory, so the libraries are copied
+    # there once. `cmake -E copy_if_different` unlinks and recreates its
+    # destination, so concurrent copies of the same file (one per example
+    # under a parallel build) can fail.
+    get_property(GOLDY_MULTI_CONFIG GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+    if(GOLDY_MULTI_CONFIG)
+        set(GOLDY_EXAMPLES_DIR "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>")
+    else()
+        set(GOLDY_EXAMPLES_DIR "${CMAKE_CURRENT_BINARY_DIR}")
+    endif()
+    set_target_properties(${GOLDY_EXAMPLES} PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${GOLDY_EXAMPLES_DIR}"
+    )
+
+    if(GOLDY_EXAMPLES_RUNTIME_LIBS)
+        add_custom_target(goldy_examples_runtime
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${GOLDY_EXAMPLES_DIR}"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                ${GOLDY_EXAMPLES_RUNTIME_LIBS}
+                "${GOLDY_EXAMPLES_DIR}"
+            COMMENT "Copying goldy_ffi and Slang libraries to the examples directory"
+            VERBATIM
+        )
+        if(TARGET goldy_ffi_build)
+            add_dependencies(goldy_examples_runtime goldy_ffi_build)
+        endif()
+        foreach(example IN LISTS GOLDY_EXAMPLES)
+            add_dependencies(${example} goldy_examples_runtime)
+        endforeach()
+    endif()
 endif()

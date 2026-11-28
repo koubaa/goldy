@@ -9,6 +9,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Buffers past one storage binding** — `RuntimeCapabilities::storage_binding_range`
+  reports how many bytes one storage binding addresses (Vulkan `maxStorageBufferRange`,
+  128 MiB on lavapipe; unbounded elsewhere), and `Runtime::storage_binding_range` the
+  value a runtime uses, which `RuntimeDescriptor::storage_binding_range` may lower. A
+  larger buffer's own descriptor covers its first range, and the rest binds through
+  windows of the range, each starting half a range after the last. A tensor view binds
+  the window it starts in, with its offsets counted from that window, so any view of up
+  to half the range binds on every device; a wider one that runs past its window is a
+  record error naming the range. A matrix product binds each operand the same way, and a
+  dense product whose row-major matrix spans more than one window records one product
+  per run of rows that fits a window. Fused kernels bind a buffer's own descriptor, so
+  views past the first window run as recorded.
+
+- **BF16 products fuse** — a storage access in the tensor algebra names how its
+  elements are encoded: one f32 per word, or two BF16 halves per word with the even
+  element in the low half. A BF16 matrix-vector product, its indexed form over one slab
+  index, and a BF16 matrix product without transposes lift as contractions over the
+  encoded weight, so automatic fusion composes them with neighbouring algebra as it
+  composes the f32 products. Each read widens its half into an f32, so a fused region
+  keeps the recorded bits. A buffer holding f32 values next to BF16 ones, such as a
+  slab of mixed weights, binds once as words, and its f32 reads reinterpret a word.
+  Outputs are f32; a buffer stored to and read as halves in one kernel is not fused.
+  The interpreter reads encoded storage the same way, and the cost model counts the
+  widening and the halved bytes.
+
 - **`max_reduce_into` / `min_reduce_into`** — the `_into` forms of the max and min
   reductions, with or without the reduced axis, so a description can reduce into its
   own scratch. Entries holding a reduction's identity (such as `-1e30` for a max next
@@ -352,6 +377,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   constant row, a parameter or a window `i + j` failed validation and the region did
   not fuse. Constant guards now decide their branch, and other guards narrow the reads
   they cover through the affine expression they compare.
+
+- **Vulkan storage descriptors stay within `maxStorageBufferRange`** — a storage buffer
+  larger than the device's range wrote a descriptor over the whole buffer, which
+  violates `VUID-VkWriteDescriptorSet-descriptorType-00333`; lavapipe happened to read
+  it, and the validation layer rejects it. Descriptors now stop at the range, and the
+  rest of the buffer binds through windows (see "Buffers past one storage binding").
+
+- **A runtime that compiled a fused kernel drops** — the runtime owned the fused-kernel
+  and stdlib MatMul pipeline caches, and every cached pipeline holds its runtime, so a
+  runtime that ever promoted a fusion or ran a stdlib MatMul was never freed, with its
+  device and every allocation on it. The caches now belong to the runtime's contexts and
+  drop with the last of them; schemes on live contexts still share one compile.
+
+- **Parallel C++ example builds no longer race on runtime libraries** — every example
+  copied `goldy_ffi` and the Slang libraries into the shared examples directory after
+  linking, and `cmake -E copy_if_different` unlinks and recreates its destination, so two
+  examples linking at once could fail the build. One `goldy_examples_runtime` target now
+  copies them once, before the examples link.
+
+- **A gathered product past the slabs keeps its epilogue** — a fused kernel whose
+  slab index was past the slab count stored zero for every output of the part, so an
+  epilogue that adds a vector stored zero instead of that vector. The zero now replaces the
+  value of each reduction that reads through the index, and what the kernel computes
+  from that zero is stored, as the unfused kernels compute it. A read through such an
+  index outside every reduction declines the region.
+
+- **A BF16 matrix-vector product holds only what its caller binds** — the GEMV bound
+  the `TensorKernels`' unit index vector as the index it does not read, so dropping the
+  `TensorKernels` before replaying the scheme made the next submit return
+  `GoldyError::StaleResource`. It binds the weight in that slot instead.
 
 - **BF16 products read views at any offset** — `matmul_bf16_into` passed the weight's
   offset in `u32` words where the kernel counts BF16 elements, so a weight view past

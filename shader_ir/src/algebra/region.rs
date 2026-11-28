@@ -10,7 +10,50 @@ use std::ops::Range;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ParcelId(pub u32);
 
-/// Where a value's elements live: element `offset + Σ strides[a]·index[a]` of `parcel`.
+/// How a parcel holds the elements a [`Storage`] counts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum Encoding {
+    /// One f32 per 32-bit word.
+    #[default]
+    F32,
+    /// Two 16-bit halves per 32-bit word, each the upper half of an f32 (bfloat16).
+    /// Element `e` is the low half of word `e / 2` when `e` is even, the high half
+    /// when it is odd, and reads as that half shifted into the top of an f32. A value
+    /// stored this way is only read.
+    Bf16,
+}
+
+impl Encoding {
+    /// Elements per 32-bit word.
+    pub fn per_word(self) -> i64 {
+        match self {
+            Encoding::F32 => 1,
+            Encoding::Bf16 => 2,
+        }
+    }
+
+    /// Bytes one element occupies.
+    pub fn bytes(self) -> u64 {
+        match self {
+            Encoding::F32 => 4,
+            Encoding::Bf16 => 2,
+        }
+    }
+
+    /// Element `e` of `words`, as f32.
+    pub fn decode(self, words: &[f32], e: usize) -> Option<f32> {
+        match self {
+            Encoding::F32 => words.get(e).copied(),
+            Encoding::Bf16 => {
+                let word = words.get(e / 2)?.to_bits();
+                Some(f32::from_bits((word >> (16 * (e % 2))) << 16))
+            }
+        }
+    }
+}
+
+/// Where a value's elements live: element `offset + Σ strides[a]·index[a]` of `parcel`,
+/// held as `encoding` says. Offsets and strides count elements, not words.
 ///
 /// The offset may depend on index parameters, never on index variables.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,6 +61,7 @@ pub struct Storage {
     pub parcel: ParcelId,
     pub offset: Affine,
     pub strides: Vec<i64>,
+    pub encoding: Encoding,
 }
 
 impl Storage {
@@ -33,6 +77,7 @@ impl Storage {
             parcel,
             offset: Affine::constant(0),
             strides,
+            encoding: Encoding::F32,
         }
     }
 
@@ -41,7 +86,13 @@ impl Storage {
             parcel,
             offset: offset.into(),
             strides: strides.to_vec(),
+            encoding: Encoding::F32,
         }
+    }
+
+    /// The same elements, held as `encoding`.
+    pub fn encoded(self, encoding: Encoding) -> Self {
+        Self { encoding, ..self }
     }
 
     /// The element an access at `index` touches.
@@ -125,6 +176,8 @@ pub enum RegionError {
     EmptyParamRange { param: String },
     /// A lane order needs a power-of-two lane count and at least one accumulator.
     ReduceOrder { value: String },
+    /// An output's storage is not [`Encoding::F32`].
+    EncodedOutput { value: String },
 }
 
 impl fmt::Display for RegionError {
@@ -156,6 +209,7 @@ impl fmt::Display for RegionError {
             ),
             RegionError::EmptyParamRange { param } => write!(f, "index parameter `{param}` has an empty range"),
             RegionError::ReduceOrder { value } => write!(f, "`{value}` names a malformed lane order"),
+            RegionError::EncodedOutput { value } => write!(f, "output `{value}` is stored as f32 words only"),
         }
     }
 }
@@ -333,6 +387,11 @@ impl Region {
                     })?;
                 if storage.offset.indices().next().is_some() {
                     return Err(RegionError::StorageOffset {
+                        value: value.name.clone(),
+                    });
+                }
+                if value.role == Role::Output && storage.encoding != Encoding::F32 {
+                    return Err(RegionError::EncodedOutput {
                         value: value.name.clone(),
                     });
                 }

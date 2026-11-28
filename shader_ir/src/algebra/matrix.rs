@@ -11,9 +11,10 @@
 use super::affine::{Affine, IndexVar};
 use super::cost::{self, Estimate};
 use super::graph::Graph;
+use super::region::Encoding;
 use super::schedule::{
-    assign, barrier, bin, cast, coord_name, field, float, int, let_float, let_int, var, IndexSource, LowerError,
-    Lowered, Prepared, Resources, Schedule,
+    assign, barrier, bin, cast, coord_name, field, float, int, let_float, let_int, masked, var, IndexSource,
+    LowerError, Lowered, Prepared, Resources, Schedule,
 };
 use super::term::{BinaryOp, ReduceOp, Term};
 use crate::{BinOp, BuiltinFn, BuiltinMask, Expr, MatrixOp, ShaderKernel, SourceMap, Stmt, MATRIX_TILE};
@@ -37,6 +38,14 @@ pub(super) fn lower(graph: &Graph, sources: &[IndexSource], subgroup: u32) -> Op
     // Tile coordinates are not the contraction's index variables, so a source whose
     // element depends on one of those variables stays on the lane or thread schedule.
     if sources.iter().any(|s| s.element.as_constant().is_none()) {
+        return None;
+    }
+    // Staged factors are f16; an encoded element may not fit one.
+    if graph
+        .region()
+        .values()
+        .any(|(_, v)| v.storage.as_ref().is_some_and(|s| s.encoding != Encoding::F32))
+    {
         return None;
     }
     let prepared = Prepared::new(graph.region()).ok()?;
@@ -150,6 +159,7 @@ fn emit(
         ),
     ];
     prepared.index_params(sources, &mut body)?;
+    emit.masked = masked(sources, &vec![true; sources.len()]);
     // The loop over this lane's elements of a tile.
     let elements_of = |e: &str, inner: Vec<Stmt>| -> Result<Vec<Stmt>, LowerError> {
         let mut inner = inner;
@@ -259,10 +269,10 @@ fn emit(
                 index: Box::new(var(&e)),
             },
         ));
+        emit.mask(&tile.term, &v, &mut values);
         emit.cache.push((tile.term.clone(), v));
     }
-    let loaded = vec![true; sources.len()];
-    values.extend(prepared.outputs(0, &mut emit, sources, &loaded)?);
+    values.extend(prepared.outputs(0, &mut emit)?);
     element.push(Stmt::If {
         cond: bin(
             BinOp::And,
@@ -278,15 +288,17 @@ fn emit(
     decls.extend(body);
     // Each tile step stages both factors, a subgroup's lanes taking turns over the
     // tile, then multiplies; the epilogue reads the tiles.
+    let decode = &|value| prepared.decode_ops(value);
     let (mut serial, mut loads, mut work) = (0, 0, 0);
     let mut macs = 0;
     let turns = u64::from(area.div_ceil(subgroup));
     for tile in tiles {
         let steps = u64::from(tile.extent.div_ceil(MATRIX_TILE));
-        let stage = cost::serial(&tile.row, &[]).max(cost::serial(&tile.column, &[])) + 1;
+        let stage = cost::serial(&tile.row, &[], decode).max(cost::serial(&tile.column, &[], decode)) + 1;
         serial += steps * (turns * stage + 2);
         loads += steps * turns * cost::loads(&tile.row, &[]).max(cost::loads(&tile.column, &[]));
-        work += groups * steps * u64::from(area) * (cost::ops(&tile.row, &[]) + cost::ops(&tile.column, &[]) + 2);
+        let factors = cost::ops(&tile.row, &[], decode) + cost::ops(&tile.column, &[], decode);
+        work += groups * steps * u64::from(area) * (factors + 2);
         macs += u64::from(m) * u64::from(n) * u64::from(tile.extent);
     }
     let computed: Vec<&Term> = tiles.iter().map(|t| &t.term).collect();

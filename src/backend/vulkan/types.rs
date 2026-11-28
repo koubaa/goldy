@@ -963,6 +963,9 @@ pub(crate) struct LogicalDevice {
     pub bindless_descriptor_set_layout: Option<vk::DescriptorSetLayout>,
     /// Global descriptor set containing all bindless resources
     pub bindless_descriptor_set: Option<vk::DescriptorSet>,
+    /// Bytes one storage descriptor addresses: `maxStorageBufferRange`, or less when the
+    /// runtime narrows it. A larger buffer's own descriptor covers only its first window.
+    pub storage_binding_range: std::sync::atomic::AtomicU64,
     /// Pipeline layout for bindless rendering (includes the global set)
     pub bindless_pipeline_layout: Option<vk::PipelineLayout>,
     /// Descriptor registry: `ResourceRegistry` + slot reference-tracking.

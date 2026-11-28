@@ -508,10 +508,6 @@ impl CompileCache {
     }
 }
 
-pub(crate) fn new_compile_cache() -> Arc<CompileCache> {
-    Arc::new(CompileCache::default())
-}
-
 impl Compiles {
     pub(crate) fn started(&self) -> u64 {
         self.started

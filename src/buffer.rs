@@ -85,6 +85,33 @@ pub(crate) struct Allocation {
     bindless_cbv: Option<u32>,
     /// Accounting deed for observer + allocator notification on drop.
     deed: Option<ParcelDeed>,
+    /// Descriptors of the windows past the first of a buffer larger than the runtime's
+    /// storage binding range, by window index. See [`Self::window`].
+    windows: Mutex<Vec<(u64, BufferView)>>,
+}
+
+/// Descriptors that address a span of a buffer, and the byte their addresses start from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StorageWindow {
+    pub(crate) srv: Option<u32>,
+    pub(crate) uav: Option<u32>,
+    /// Byte of the buffer at address 0 of the window.
+    pub(crate) base: u64,
+}
+
+impl StorageWindow {
+    pub(crate) fn resource_index(self, access: ResourceAccess) -> Option<u32> {
+        match access {
+            ResourceAccess::Read => self.srv,
+            ResourceAccess::Write | ResourceAccess::ReadWrite => self.uav,
+        }
+    }
+}
+
+/// Window `w` of a buffer starts `w` strides in. A stride is half the binding range, a
+/// multiple of 256 bytes so every window starts on any descriptor offset alignment.
+pub(crate) fn window_stride(range: u64) -> u64 {
+    (range / 2) & !255
 }
 
 #[allow(dead_code)]
@@ -164,6 +191,7 @@ impl Allocation {
             bindless_srv,
             bindless_cbv,
             deed: None,
+            windows: Mutex::default(),
         })
     }
     pub(crate) fn new_with_stride(
@@ -206,6 +234,7 @@ impl Allocation {
             bindless_srv,
             bindless_cbv,
             deed: None,
+            windows: Mutex::default(),
         })
     }
 
@@ -265,6 +294,7 @@ impl Allocation {
             bindless_srv,
             bindless_cbv,
             deed: None,
+            windows: Mutex::default(),
         };
         buffer.write(0, bytes)?;
         Ok(buffer)
@@ -331,6 +361,7 @@ impl Allocation {
             bindless_srv,
             bindless_cbv,
             deed: None,
+            windows: Mutex::default(),
         };
         buffer.write(0, data)?;
         Ok(buffer)
@@ -408,6 +439,7 @@ impl Allocation {
         if new_size == self.size {
             return Ok(());
         }
+        self.windows.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
         self.resize_count = self.resize_count.saturating_add(1);
         if new_size <= self.allocated_size {
             let old_logical = self.size;
@@ -434,6 +466,7 @@ impl Allocation {
         if new_size == self.size {
             return Ok(());
         }
+        self.windows.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
         self.resize_count = self.resize_count.saturating_add(1);
         if new_size <= self.allocated_size {
             let mut backend = self.backend.lock().unwrap();
@@ -478,6 +511,51 @@ impl Allocation {
 
     pub(crate) fn device(&self) -> &Runtime {
         &self.device
+    }
+
+    /// The descriptors that address bytes `[lo, hi)` of this storage buffer.
+    ///
+    /// A buffer within the runtime's [`Runtime::storage_binding_range`] binds whole, at
+    /// base 0. A larger one binds through windows of that range, each starting half a
+    /// range after the last; window 0 is the buffer's own descriptor. The span takes the
+    /// window it starts in, and fails when it runs past that window's end, which a span
+    /// of up to half the range never does.
+    pub(crate) fn window(&self, lo: u64, hi: u64) -> Result<StorageWindow> {
+        let whole = StorageWindow {
+            srv: self.bindless_srv,
+            uav: self.bindless_uav,
+            base: 0,
+        };
+        let range = self.device.storage_binding_range();
+        if self.size <= range || self.access != BufferKind::Scattered {
+            return Ok(whole);
+        }
+        let stride = window_stride(range);
+        let index = lo / stride;
+        let base = index * stride;
+        if hi > base + range || lo > hi {
+            anyhow::bail!(
+                "bytes [{lo}, {hi}) of a {}-byte buffer do not fit one {range}-byte storage binding",
+                self.size
+            );
+        }
+        if index == 0 {
+            return Ok(whole);
+        }
+        let mut windows = self.windows.lock().unwrap();
+        let view = match windows.iter().find(|(i, _)| *i == index) {
+            Some((_, view)) => view,
+            None => {
+                let view = self.create_view(base, range.min(self.size - base), self.element_stride)?;
+                windows.push((index, view));
+                &windows.last().unwrap().1
+            }
+        };
+        Ok(StorageWindow {
+            srv: view.resource_index(ResourceAccess::Read),
+            uav: view.resource_index(ResourceAccess::Write),
+            base,
+        })
     }
 
     /// Clear the buffer (fill with zeros) from offset for size bytes.
@@ -526,6 +604,7 @@ impl Allocation {
 impl Drop for Allocation {
     fn drop(&mut self) {
         tracing::trace!(size = self.size, access = ?self.access, "Destroying buffer");
+        self.windows.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
         if let Ok(mut backend) = self.backend.lock() {
             backend.destroy_buffer(self.handle);
         }

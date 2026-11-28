@@ -282,11 +282,11 @@ pub(super) fn build(spec: &RegionSpec) -> Built {
             }
             Store::AtParam => {
                 let numel: i64 = shape.iter().map(|&e| i64::from(e)).product();
-                Some(Storage {
-                    parcel: fresh(&mut parcels),
-                    offset: Affine::from(pos) * numel,
-                    strides: packed_strides(&shape),
-                })
+                Some(Storage::strided(
+                    fresh(&mut parcels),
+                    Affine::from(pos) * numel,
+                    &packed_strides(&shape),
+                ))
             }
         };
         let name = format!("v{n}");

@@ -136,6 +136,7 @@ pub(super) fn adapter_capabilities(
         vk::PhysicalDeviceType::CPU => crate::FpContraction::Never,
         _ => crate::FpContraction::Unmarked,
     };
+    caps.storage_binding_range = u64::from(dev.properties.limits.max_storage_buffer_range);
     caps
 }
 
@@ -795,6 +796,9 @@ pub(super) fn create(state: &mut VulkanState, adapter_id: u32) -> Result<DeviceH
             bindless_descriptor_pool,
             bindless_descriptor_set_layout,
             bindless_descriptor_set,
+            storage_binding_range: std::sync::atomic::AtomicU64::new(u64::from(
+                physical_device.properties.limits.max_storage_buffer_range,
+            )),
             bindless_pipeline_layout,
             descriptors: Arc::new(Mutex::new(types::DescriptorRegistry::new())),
             deletion_queue: Mutex::new(types::DeviceDeletionQueue::new()),
