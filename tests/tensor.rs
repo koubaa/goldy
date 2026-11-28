@@ -1088,6 +1088,226 @@ fn bf16_matvec_promotes_inside_the_dot() {
     assert_eq!(got, vec![3.0, 8.0], "{got:?}");
 }
 
+/// What an output holds outside the view a product writes.
+const UNTOUCHED: f32 = 0.5;
+
+/// Small integers, so every BF16 product and sum below is exact.
+fn grid(rows: usize, cols: usize, salt: usize) -> Vec<f32> {
+    (0..rows * cols)
+        .map(|i| ((i / cols * 7 + i % cols * 3 + salt) % 9) as f32 - 4.0)
+        .collect()
+}
+
+/// `a[rows, k] @ b[k, n]`, row-major.
+fn host_matmul(a: &[f32], b: &[f32], rows: usize, k: usize, n: usize) -> Vec<f32> {
+    (0..rows * n)
+        .map(|o| (0..k).map(|p| a[o / n * k + p] * b[p * n + o % n]).sum())
+        .collect()
+}
+
+#[test]
+fn bf16_matvec_reads_views_at_any_offset() {
+    let _gpu = gpu_lock();
+    let device = runtime();
+    let ctx = submission::submission_context(&device);
+    let kernels = TensorKernels::new(&device).unwrap();
+    // k = 37 runs both accumulators and the tail; odd k starts odd rows in a word's high half.
+    let (total, k) = (6usize, 37usize);
+    let w = grid(total, k, 0);
+    let weight = Tensor::from_bytes(
+        &device,
+        TensorShape::matrix(total as u32, k as u32),
+        TensorDType::BF16,
+        &bf16_bytes(&w),
+    )
+    .unwrap();
+    let xs = grid(1, k + 5, 1);
+    let x_all = Tensor::from_f32(&device, TensorShape::vector((k + 5) as u32), &xs).unwrap();
+    for (first, rows, x_at, y_at) in [
+        (1usize, 3usize, 2usize, 1usize),
+        (2, 4, 5, 0),
+        (0, 6, 0, 3),
+        (5, 1, 4, 2),
+    ] {
+        let out = Tensor::from_f32(&device, TensorShape::vector(9), &[UNTOUCHED; 9]).unwrap();
+        let mut scheme = Scheme::new(&ctx);
+        let view = weight.view().narrow(0, first as u32, rows as u32).unwrap();
+        let x = x_all.view().narrow(0, x_at as u32, k as u32).unwrap();
+        let y = out.view().narrow(0, y_at as u32, rows as u32).unwrap();
+        kernels
+            .recorder(&mut scheme)
+            .matmul_bf16_into("bf16", view, x, y)
+            .unwrap();
+        let mut want = vec![UNTOUCHED; 9];
+        want[y_at..y_at + rows].copy_from_slice(&host_matmul(
+            &w[first * k..(first + rows) * k],
+            &xs[x_at..x_at + k],
+            rows,
+            k,
+            1,
+        ));
+        assert_eq!(
+            read_f32(&mut scheme, out.buffer()),
+            want,
+            "rows {first}..{} x@{x_at} y@{y_at}",
+            first + rows
+        );
+    }
+}
+
+#[test]
+fn bf16_matmul_reads_views_at_any_offset() {
+    let _gpu = gpu_lock();
+    let device = runtime();
+    let ctx = submission::submission_context(&device);
+    let kernels = TensorKernels::new(&device).unwrap();
+    let (total, k, n) = (5usize, 7usize, 3usize);
+    let w = grid(total, k, 2);
+    let weight = Tensor::from_bytes(
+        &device,
+        TensorShape::matrix(total as u32, k as u32),
+        TensorDType::BF16,
+        &bf16_bytes(&w),
+    )
+    .unwrap();
+    let bs = grid(k + 2, n, 4);
+    let b_all = Tensor::from_f32(&device, TensorShape::matrix((k + 2) as u32, n as u32), &bs).unwrap();
+    let (first, rows, b_row, c_row) = (1usize, 3usize, 2usize, 1usize);
+    let out = Tensor::from_f32(&device, TensorShape::matrix(5, n as u32), &vec![UNTOUCHED; 5 * n]).unwrap();
+    let mut scheme = Scheme::new(&ctx);
+    let view = weight.view().narrow(0, first as u32, rows as u32).unwrap();
+    let b = b_all.view().narrow(0, b_row as u32, k as u32).unwrap();
+    let c = out.view().narrow(0, c_row as u32, rows as u32).unwrap();
+    kernels
+        .recorder(&mut scheme)
+        .matmul_bf16_into("bf16_gemm", view, b, c)
+        .unwrap();
+    let mut want = vec![UNTOUCHED; 5 * n];
+    want[c_row * n..(c_row + rows) * n].copy_from_slice(&host_matmul(
+        &w[first * k..(first + rows) * k],
+        &bs[b_row * n..(b_row + k) * n],
+        rows,
+        k,
+        n,
+    ));
+    assert_eq!(read_f32(&mut scheme, out.buffer()), want);
+}
+
+#[test]
+fn bf16_indexed_matvec_reads_views_at_any_offset() {
+    let _gpu = gpu_lock();
+    let device = runtime();
+    let ctx = submission::submission_context(&device);
+    let kernels = TensorKernels::new(&device).unwrap();
+    // Four slabs of [3, 5]; the view is slabs 1..4, so it starts at element 15, a high half.
+    let (slabs, rows, k) = (4usize, 3usize, 5usize);
+    let w = grid(slabs * rows, k, 3);
+    let weight = Tensor::from_bytes(
+        &device,
+        TensorShape::from_dims(&[slabs as u32, rows as u32, k as u32]).unwrap(),
+        TensorDType::BF16,
+        &bf16_bytes(&w),
+    )
+    .unwrap();
+    let view = weight.view().narrow(0, 1, 3).unwrap();
+    let xs = grid(1, k + 3, 5);
+    let x_all = Tensor::from_f32(&device, TensorShape::vector((k + 3) as u32), &xs).unwrap();
+    let x = x_all.view().narrow(0, 3, k as u32).unwrap();
+    // The index view starts at element 1, and slot 1 reads its element 1: ids[2].
+    let ids = Tensor::from_u32(&device, TensorShape::vector(4), &[7, 7, 2, 7]).unwrap();
+    let ids_view = ids.view().narrow(0, 1, 3).unwrap();
+    let out = Tensor::from_f32(&device, TensorShape::vector(6), &[UNTOUCHED; 6]).unwrap();
+    let y = out.view().narrow(0, 2, rows as u32).unwrap();
+    let mut scheme = Scheme::new(&ctx);
+    kernels
+        .recorder(&mut scheme)
+        .matmul_indexed_into("bf16_gather", view, x, ids_view, 1, y)
+        .unwrap();
+    // View slab 2 is stored slab 3.
+    let slab = &w[3 * rows * k..4 * rows * k];
+    let mut want = vec![UNTOUCHED; 6];
+    want[2..2 + rows].copy_from_slice(&host_matmul(slab, &xs[3..3 + k], rows, k, 1));
+    assert_eq!(read_f32(&mut scheme, out.buffer()), want);
+
+    // An index past the view's three slabs reads zeros.
+    ids.buffer().write(0, bytemuck::cast_slice(&[7u32, 7, 3, 7])).unwrap();
+    want[2..2 + rows].fill(0.0);
+    assert_eq!(read_f32(&mut scheme, out.buffer()), want);
+}
+
+#[test]
+fn bf16_products_reject_strided_vectors() {
+    let _gpu = gpu_lock();
+    let device = runtime();
+    let ctx = submission::submission_context(&device);
+    let kernels = TensorKernels::new(&device).unwrap();
+    let weight = Tensor::from_bytes(
+        &device,
+        TensorShape::matrix(2, 2),
+        TensorDType::BF16,
+        &bf16_bytes(&[1.0; 4]),
+    )
+    .unwrap();
+    let pairs = Tensor::from_f32(&device, TensorShape::matrix(2, 2), &[1.0, 2.0, 3.0, 4.0]).unwrap();
+    let column = TensorLayout::strided(TensorDType::F32, TensorShape::vector(2), 0, &[2]).unwrap();
+    let column = TensorView::new(pairs.buffer(), column).unwrap();
+    let out = Tensor::zeros(&device, TensorShape::vector(2), TensorDType::F32).unwrap();
+    let mut scheme = Scheme::new(&ctx);
+    let err = expect_record_err(kernels.recorder(&mut scheme).matmul_bf16_into(
+        "bf16",
+        weight.view(),
+        column,
+        out.view(),
+    ));
+    assert!(err.to_string().contains("contiguous"), "{err}");
+
+    let slabs = Tensor::from_bytes(
+        &device,
+        TensorShape::from_dims(&[1, 2, 2]).unwrap(),
+        TensorDType::BF16,
+        &bf16_bytes(&[1.0; 4]),
+    )
+    .unwrap();
+    let ids = Tensor::from_u32(&device, TensorShape::vector(1), &[0]).unwrap();
+    let err = expect_record_err(kernels.recorder(&mut scheme).matmul_indexed_into(
+        "bf16_gather",
+        slabs.view(),
+        column,
+        ids.view(),
+        0,
+        out.view(),
+    ));
+    assert!(err.to_string().contains("packed x"), "{err}");
+}
+
+#[test]
+fn block_scaled_products_reject_offset_views() {
+    let _gpu = gpu_lock();
+    let device = runtime();
+    let ctx = submission::submission_context(&device);
+    let kernels = TensorKernels::new(&device).unwrap();
+    let codes = Tensor::from_bytes(&device, TensorShape::matrix(1, 8), TensorDType::U8, &[0x22; 8]).unwrap();
+    let scales = Tensor::from_bytes(&device, TensorShape::matrix(1, 1), TensorDType::F8E4M3, &[0x38]).unwrap();
+    let xs = Tensor::from_f32(&device, TensorShape::vector(17), &[1.0; 17]).unwrap();
+    let out = Tensor::zeros(&device, TensorShape::vector(1), TensorDType::F32).unwrap();
+    let mut scheme = Scheme::new(&ctx);
+    let err = expect_record_err(kernels.recorder(&mut scheme).matmul_block_scaled_into(
+        "block",
+        goldy::BlockScaled {
+            codes: codes.view(),
+            scales: scales.view(),
+            elems: goldy::ops::PackedElem::E2M1,
+            scale: goldy::ops::PackedScale::E4M3,
+            block: [1, 16],
+            global: None,
+        },
+        xs.view().narrow(0, 1, 16).unwrap(),
+        None,
+        out.view(),
+    ));
+    assert!(err.to_string().contains("element 0"), "{err}");
+}
+
 const TORCH_E4M3_BITS: [u32; 256] = [
     0x00000000, 0x3b000000, 0x3b800000, 0x3bc00000, 0x3c000000, 0x3c200000, 0x3c400000, 0x3c600000, 0x3c800000,
     0x3c900000, 0x3ca00000, 0x3cb00000, 0x3cc00000, 0x3cd00000, 0x3ce00000, 0x3cf00000, 0x3d000000, 0x3d100000,
