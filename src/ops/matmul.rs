@@ -1,8 +1,9 @@
 //! Backend-selected matrix multiply recorded as a scheme node.
 
 use super::matmul_kernel::{
-    GemmBf16Kernel, GemvBf16Kernel, GemvBlockKernel, GemvF32IndexedKernel, GemvF32Kernel, MatMulF32Kernel,
-    FLAG_ACCUMULATE, FLAG_TRANSPOSE_A, FLAG_TRANSPOSE_B, GEMV_ROWS_PER_GROUP,
+    GemmBf16Kernel, GemmRowPanelF32Kernel, GemvBf16Kernel, GemvBlockKernel, GemvF32IndexedKernel, GemvF32Kernel,
+    GemvPanelF32Kernel, MatMulF32Kernel, FLAG_ACCUMULATE, FLAG_TRANSPOSE_A, FLAG_TRANSPOSE_B, GEMV_ROWS_PER_GROUP,
+    PANEL_MAX_PACKED_EXTENT,
 };
 use crate::backend::{BufferHandle, ComputePipelineHandle};
 use crate::compute::ComputePipeline;
@@ -366,9 +367,17 @@ pub(crate) enum MatMulFallback {
     GemvIndexed = 4,
     /// `gemv_block`: block-scaled `A`, 32 lanes per row.
     GemvBlock = 5,
+    /// `gemv_panel_f32`: 32-lane cooperative reduction for `1..=4` right-hand vectors
+    /// (or `1..=4` left-hand rows when `B` is transposed `[n, k]`).
+    GemvPanel = 6,
+    /// `gemm_row_panel_f32`: coalesced row-panel product for `1..=4` left-hand rows
+    /// when `B` is row-major `[k, n]`.
+    GemmRowPanel = 7,
 }
 
 impl MatMulFallback {
+    pub(crate) const COUNT: usize = 8;
+
     pub(crate) fn for_node(desc: &MatMulDesc, a: &MatMulOperand, b: &MatMulOperand, c: &MatMulOperand) -> Self {
         match desc.dtype {
             MatMulDType::BlockScaled => Self::GemvBlock,
@@ -383,6 +392,10 @@ impl MatMulFallback {
             MatMulDType::F32 => {
                 if gemv_user_slots(desc, a, b, c).is_ok() {
                     Self::Gemv
+                } else if gemv_panel_user_slots(desc, a, b, c).is_ok() {
+                    Self::GemvPanel
+                } else if gemm_row_panel_user_slots(desc, a, b, c).is_ok() {
+                    Self::GemmRowPanel
                 } else {
                     Self::Gemm
                 }
@@ -426,32 +439,37 @@ fn apple_m_generation(adapter_name: &str) -> Option<u32> {
 pub(crate) struct MatMulTuning {
     /// Stdlib-eligible GEMVs (`n = 1`) run on `gemv_f32`.
     pub stdlib_gemv: bool,
+    /// Narrow-panel products with `min(m, n) <= stdlib_panel_max` (`<= 4`) run on
+    /// `gemv_panel_f32` / `gemm_row_panel_f32` without leaving the compute encoder.
+    pub stdlib_panel_max: u32,
     /// GEMMs with `n` below this run on `matmul_f32` when its constraints hold.
     pub library_min_n: u32,
     /// GEMMs with `m * n * k` below this run on `matmul_f32` when its constraints hold,
-    /// avoiding encoder-boundary splits and keeping low-rank decode projections fusable.
+    /// avoiding encoder-boundary splits and keeping small projections fusable.
     pub library_min_macs: u64,
 }
 
 /// Apple M1 (T8103), from `llama3.goldy/tools/gemv_bench`: `MPSMatrixMultiplication`
 /// costs about `n × 0.7 ms` at 768×768 for `n ≤ 3` (6–18× slower than `gemv_f32` at
-/// `n = 1`) and switches to a real GEMM at `n = 4`, where it beats `matmul_f32`.
-/// Tiny multi-row projections (`m * n * k < 128K`, such as per-head low-rank projections
-/// during decode) stay on `matmul_f32` so they neither split the Metal compute encoder
-/// nor block semantic fusion.
+/// `n = 1`) and breaks the active Metal compute encoder on every invocation.
+/// Narrow panels (`min(m, n) ≤ 4`) run on the 32-lane simdgroup panel kernels so `1..=4`
+/// vectors stay inside one compute encoder; small multi-row products (`m * n * k < 512K`)
+/// stay on `matmul_f32` so they neither split the encoder nor block semantic fusion.
 const APPLE_M1: MatMulTuning = MatMulTuning {
     stdlib_gemv: true,
+    stdlib_panel_max: 4,
     library_min_n: 4,
-    library_min_macs: 131_072,
+    library_min_macs: 524_288,
 };
 
 impl MatMulTuning {
     pub(crate) fn for_hardware(hardware: MatMulHardware) -> Self {
         match hardware {
-            // cuBLAS picks split-K `gemvx` plus a reduce launch for decode-sized GEMVs,
+            // cuBLAS picks split-K `gemvx` plus a reduce launch for single-vector GEMVs,
             // which the single-pass stdlib GEMV beats.
             MatMulHardware::Cuda => Self {
                 stdlib_gemv: true,
+                stdlib_panel_max: 0,
                 library_min_n: 1,
                 library_min_macs: 0,
             },
@@ -460,6 +478,7 @@ impl MatMulTuning {
             MatMulHardware::AppleSilicon { .. } => APPLE_M1,
             MatMulHardware::Other => Self {
                 stdlib_gemv: false,
+                stdlib_panel_max: 0,
                 library_min_n: 1,
                 library_min_macs: 0,
             },
@@ -467,13 +486,17 @@ impl MatMulTuning {
     }
 
     /// Hardware defaults with `GOLDY_MATMUL_GEMV=stdlib|library`,
-    /// `GOLDY_MATMUL_LIBRARY_MIN_N=<n>`, and `GOLDY_MATMUL_LIBRARY_MIN_MACS=<macs>` applied.
+    /// `GOLDY_MATMUL_PANEL_MAX=<k>`, `GOLDY_MATMUL_LIBRARY_MIN_N=<n>`, and
+    /// `GOLDY_MATMUL_LIBRARY_MIN_MACS=<macs>` applied.
     pub(crate) fn resolve(hardware: MatMulHardware) -> Self {
         let mut tuning = Self::for_hardware(hardware);
         if let Ok(v) = std::env::var("GOLDY_MATMUL_GEMV") {
             match v.to_ascii_lowercase().as_str() {
                 "stdlib" | "goldy" | "fallback" => tuning.stdlib_gemv = true,
-                "library" | "native" => tuning.stdlib_gemv = false,
+                "library" | "native" => {
+                    tuning.stdlib_gemv = false;
+                    tuning.stdlib_panel_max = 0;
+                }
                 _ => {}
             }
         }
@@ -482,6 +505,13 @@ impl MatMulTuning {
             .and_then(|v| v.parse().ok())
         {
             tuning.library_min_n = n;
+            tuning.stdlib_panel_max = n.saturating_sub(1).min(4);
+        }
+        if let Some(panel) = std::env::var("GOLDY_MATMUL_PANEL_MAX")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+        {
+            tuning.stdlib_panel_max = panel.min(4);
         }
         if let Some(macs) = std::env::var("GOLDY_MATMUL_LIBRARY_MIN_MACS")
             .ok()
@@ -525,6 +555,13 @@ fn use_native_with(
         MatMulPolicy::Library => true,
         MatMulPolicy::Default => match fallback {
             MatMulFallback::Gemv => !tuning.stdlib_gemv,
+            MatMulFallback::GemvPanel | MatMulFallback::GemmRowPanel => {
+                let narrow = desc.m.min(desc.n);
+                let macs = u64::from(desc.m)
+                    .saturating_mul(u64::from(desc.n))
+                    .saturating_mul(u64::from(desc.k));
+                !(narrow <= tuning.stdlib_panel_max || macs < tuning.library_min_macs)
+            }
             MatMulFallback::Gemm => {
                 let macs = u64::from(desc.m)
                     .saturating_mul(u64::from(desc.n))
@@ -545,8 +582,17 @@ pub(crate) fn fallback_workgroups(desc: &MatMulDesc, fallback: MatMulFallback) -
             let threads = desc.m.saturating_mul(desc.n);
             (threads.div_ceil(256).max(1), 1, 1)
         }
+        MatMulFallback::GemmRowPanel => (desc.n.div_ceil(256).max(1), 1, 1),
         MatMulFallback::Gemv | MatMulFallback::GemvBf16 | MatMulFallback::GemvBlock => {
             (desc.m.div_ceil(GEMV_ROWS_PER_GROUP).max(1), 1, 1)
+        }
+        MatMulFallback::GemvPanel => {
+            let rows = if !desc.transpose_a && (1..=4).contains(&desc.n) {
+                desc.m
+            } else {
+                desc.n
+            };
+            (rows.div_ceil(GEMV_ROWS_PER_GROUP).max(1), 1, 1)
         }
         MatMulFallback::GemvIndexed => {
             let batch = desc.index.map(|i| i.batch.max(1)).unwrap_or(1);
@@ -565,6 +611,8 @@ pub(crate) fn fallback_user_slots(
     match fallback {
         MatMulFallback::Gemm => Ok(gemm_user_slots(desc, a, b, c)?.to_vec()),
         MatMulFallback::Gemv => Ok(gemv_user_slots(desc, a, b, c)?.to_vec()),
+        MatMulFallback::GemvPanel => Ok(gemv_panel_user_slots(desc, a, b, c)?.to_vec()),
+        MatMulFallback::GemmRowPanel => Ok(gemm_row_panel_user_slots(desc, a, b, c)?.to_vec()),
         MatMulFallback::GemvBf16 | MatMulFallback::GemmBf16 => Ok(bf16_user_slots(desc, a, b, c)?),
         MatMulFallback::GemvIndexed => Ok(indexed_f32_user_slots(desc, a, b, c)?),
         MatMulFallback::GemvBlock => Ok(block_user_slots(desc, a, b, c)?),
@@ -606,6 +654,103 @@ fn gemv_user_slots(
     }
     Ok([
         desc.m,
+        desc.k,
+        a.leading_dim,
+        b.leading_dim,
+        c.leading_dim,
+        fit_offset("A", a.offset_elements)?,
+        fit_offset("B", b.offset_elements)?,
+        fit_offset("C", c.offset_elements)?,
+    ])
+}
+
+fn stdlib_f32_epilogue_ok(desc: &MatMulDesc) -> bool {
+    desc.dtype == MatMulDType::F32
+        && desc.index.is_none()
+        && desc.alpha == 1.0
+        && (desc.beta == 0.0 || desc.beta == 1.0)
+}
+
+fn valid_matrix_leading_dims(desc: &MatMulDesc, a: &MatMulOperand, b: &MatMulOperand, c: &MatMulOperand) -> bool {
+    a.leading_dim >= desc.packed_lda() && b.leading_dim >= desc.packed_ldb() && c.leading_dim >= desc.packed_ldc()
+}
+
+/// `gemv_panel_f32` scalars: `(mode << 27) | rows, k, mat_ld, vec_ld, out_ld, a_off, b_off, c_off`.
+fn gemv_panel_user_slots(
+    desc: &MatMulDesc,
+    a: &MatMulOperand,
+    b: &MatMulOperand,
+    c: &MatMulOperand,
+) -> Result<[u32; 8], GoldyError> {
+    if !stdlib_f32_epilogue_ok(desc) || !valid_matrix_leading_dims(desc, a, b, c) {
+        return Err(GoldyError::Validation(
+            "matmul: panel gemv needs valid leading dims, alpha = 1, beta in {0, 1}".into(),
+        ));
+    }
+    let accumulate = u32::from(desc.beta == 1.0);
+    let (rows, vecs, swap_ab, vec_transposed, mat_ld, vec_ld) = if !desc.transpose_a && (1..=4).contains(&desc.n) {
+        (
+            desc.m,
+            desc.n,
+            0u32,
+            u32::from(desc.transpose_b),
+            a.leading_dim,
+            b.leading_dim,
+        )
+    } else if desc.transpose_b && (1..=4).contains(&desc.m) {
+        (
+            desc.n,
+            desc.m,
+            1u32,
+            u32::from(!desc.transpose_a),
+            b.leading_dim,
+            a.leading_dim,
+        )
+    } else {
+        return Err(GoldyError::Validation(
+            "matmul: panel gemv needs (n in 1..=4 && !transpose_a) or (m in 1..=4 && transpose_b)".into(),
+        ));
+    };
+    if rows == 0 || rows > PANEL_MAX_PACKED_EXTENT {
+        return Err(GoldyError::Validation(
+            "matmul: panel gemv row extent exceeds 27-bit packed field".into(),
+        ));
+    }
+    let mode = (vecs - 1) | (swap_ab << 2) | (vec_transposed << 3) | (accumulate << 4);
+    Ok([
+        (mode << 27) | rows,
+        desc.k,
+        mat_ld,
+        vec_ld,
+        c.leading_dim,
+        fit_offset("A", a.offset_elements)?,
+        fit_offset("B", b.offset_elements)?,
+        fit_offset("C", c.offset_elements)?,
+    ])
+}
+
+/// `gemm_row_panel_f32` scalars: `(mode << 27) | n, k, lda, ldb, ldc, a_off, b_off, c_off`.
+fn gemm_row_panel_user_slots(
+    desc: &MatMulDesc,
+    a: &MatMulOperand,
+    b: &MatMulOperand,
+    c: &MatMulOperand,
+) -> Result<[u32; 8], GoldyError> {
+    if !stdlib_f32_epilogue_ok(desc)
+        || !valid_matrix_leading_dims(desc, a, b, c)
+        || desc.transpose_b
+        || !(1..=4).contains(&desc.m)
+        || desc.n == 0
+        || desc.n > PANEL_MAX_PACKED_EXTENT
+    {
+        return Err(GoldyError::Validation(
+            "matmul: row-panel gemm needs m in 1..=4, !transpose_b, valid leading dims".into(),
+        ));
+    }
+    let accumulate = u32::from(desc.beta == 1.0);
+    let mode = (desc.m - 1) | (u32::from(desc.transpose_a) << 2) | (accumulate << 3);
+    Ok([
+        (mode << 27) | desc.n,
         desc.k,
         a.leading_dim,
         b.leading_dim,
@@ -973,6 +1118,8 @@ pub(crate) fn prepare_stdlib(
     Ok(match kind {
         MatMulFallback::Gemm => prepare!(MatMulF32Kernel),
         MatMulFallback::Gemv => prepare!(GemvF32Kernel),
+        MatMulFallback::GemvPanel => prepare!(GemvPanelF32Kernel),
+        MatMulFallback::GemmRowPanel => prepare!(GemmRowPanelF32Kernel),
         MatMulFallback::GemvBf16 => prepare!(GemvBf16Kernel),
         MatMulFallback::GemmBf16 => prepare!(GemmBf16Kernel),
         MatMulFallback::GemvIndexed => prepare!(GemvF32IndexedKernel),
@@ -1133,7 +1280,9 @@ mod tests {
             transpose_a: true,
             ..gemv
         };
-        let scaled = MatMulDesc { beta: 1.0, ..gemv };
+        let accum = MatMulDesc { beta: 1.0, ..gemv };
+        assert_eq!(MatMulFallback::for_node(&accum, &a, &b, &c), MatMulFallback::GemvPanel);
+        let scaled = MatMulDesc { beta: 2.0, ..gemv };
         for desc in [gemm, transposed, scaled] {
             assert_eq!(
                 MatMulFallback::for_node(&desc, &a, &b, &c),
@@ -1143,6 +1292,59 @@ mod tests {
         }
         let far = operand(u64::from(u32::MAX) + 1, 9);
         assert_eq!(MatMulFallback::for_node(&gemv, &far, &b, &c), MatMulFallback::Gemm);
+    }
+
+    #[test]
+    fn panel_routing_keeps_narrow_m_and_n_on_stdlib_for_apple_silicon() {
+        let metal = BackendType::Metal;
+        let m1_tuning = MatMulTuning::for_hardware(MatMulHardware::detect(metal, "Apple M1"));
+        for extent in 1..=4 {
+            // Column panel C[2048, 1..=4] = A[2048, 768] @ B[768, 1..=4].
+            let col_desc = MatMulDesc::gemm(2048, extent, 768);
+            let (a, b, c) = (operand(0, 768), operand(0, extent), operand(0, extent));
+            let col_fb = MatMulFallback::for_node(&col_desc, &a, &b, &c);
+            assert!(
+                matches!(col_fb, MatMulFallback::Gemv | MatMulFallback::GemvPanel),
+                "n={extent}: got {col_fb:?}"
+            );
+            assert!(
+                !use_native_with(MatMulPolicy::Default, m1_tuning, metal, &col_desc, col_fb, true),
+                "n={extent} must stay on stdlib on Apple Silicon"
+            );
+
+            // Row panel C[1..=4, 2048] = A[1..=4, 768] @ B[2048, 768]^T.
+            let mut row_tb = MatMulDesc::gemm(extent, 2048, 768);
+            row_tb.transpose_b = true;
+            let (ra, rb, rc) = (operand(0, 768), operand(0, 768), operand(0, 2048));
+            let row_tb_fb = MatMulFallback::for_node(&row_tb, &ra, &rb, &rc);
+            assert_eq!(row_tb_fb, MatMulFallback::GemvPanel, "m={extent} transpose_b");
+            assert!(
+                !use_native_with(MatMulPolicy::Default, m1_tuning, metal, &row_tb, row_tb_fb, true),
+                "m={extent} transpose_b must stay on stdlib on Apple Silicon"
+            );
+
+            // Row panel C[1..=4, 2048] = A[1..=4, 768] @ B[768, 2048].
+            let row_nt = MatMulDesc::gemm(extent, 2048, 768);
+            let (na, nb, nc) = (operand(0, 768), operand(0, 2048), operand(0, 2048));
+            let row_nt_fb = MatMulFallback::for_node(&row_nt, &na, &nb, &nc);
+            assert_eq!(row_nt_fb, MatMulFallback::GemmRowPanel, "m={extent} !transpose_b");
+            assert!(
+                !use_native_with(MatMulPolicy::Default, m1_tuning, metal, &row_nt, row_nt_fb, true),
+                "m={extent} !transpose_b must stay on stdlib on Apple Silicon"
+            );
+        }
+        // Larger GEMMs (>= 5 on both axes and >= 512K MACs) still route to MPS.
+        let wide = MatMulDesc::gemm(8, 2048, 768);
+        let (wa, wb, wc) = (operand(0, 768), operand(0, 2048), operand(0, 2048));
+        assert_eq!(MatMulFallback::for_node(&wide, &wa, &wb, &wc), MatMulFallback::Gemm);
+        assert!(use_native_with(
+            MatMulPolicy::Default,
+            m1_tuning,
+            metal,
+            &wide,
+            MatMulFallback::Gemm,
+            true
+        ));
     }
 
     #[test]
@@ -1175,7 +1377,7 @@ mod tests {
         let m1_tuning = MatMulTuning::for_hardware(MatMulHardware::detect(metal, m1));
         assert!(
             !use_native_with(Default, m1_tuning, metal, &MatMulDesc::gemm(18, 128, 16), Gemm, true),
-            "tiny low-rank decode projection stays on stdlib matmul_f32"
+            "tiny low-rank panel product stays on stdlib matmul_f32"
         );
         assert!(
             use_native_with(Default, m1_tuning, metal, &MatMulDesc::gemm(18, 128, 16), Gemm, false),
@@ -1189,5 +1391,51 @@ mod tests {
         assert_eq!(apple_m_generation("Apple M2 Pro"), Some(2));
         assert_eq!(apple_m_generation("Apple M10 Ultra"), Some(10));
         assert_eq!(apple_m_generation("AMD Radeon Pro 5500M"), None);
+    }
+
+    #[test]
+    fn all_matmul_stdlib_shaders_compile_to_metal_msl() {
+        use crate::slang::{ShaderTarget, SlangCompiler, SlangStage};
+        let compiler = SlangCompiler::new().expect("Slang compiler");
+        let shader_dir = format!("{}/shaders", env!("CARGO_MANIFEST_DIR"));
+        for (name, ref src) in super::super::matmul_kernel::stdlib_metal_smoke_shaders() {
+            let relaxed = compiler
+                .compile_bindless_with_reflection_and_defines(
+                    src,
+                    ShaderTarget::Metal,
+                    &[("cs_main", SlangStage::Compute)],
+                    &[&shader_dir],
+                    &[("GOLDY_SUBGROUP_WIDTH", "32")],
+                    &[],
+                    crate::OptimizationLevel::Default,
+                )
+                .unwrap_or_else(|e| panic!("{name} Relaxed Metal MSL compile failed: {e:#}"));
+            let msl_relaxed = relaxed.shader.as_str().expect("MSL text");
+            if name != "gemm_row_panel_f32" {
+                assert!(
+                    msl_relaxed.contains("simd_sum"),
+                    "{name} Relaxed MSL expected simd_sum:\n{msl_relaxed}"
+                );
+            }
+
+            let precise = compiler
+                .compile_bindless_with_reflection_and_defines(
+                    src,
+                    ShaderTarget::Metal,
+                    &[("cs_main", SlangStage::Compute)],
+                    &[&shader_dir],
+                    &[("GOLDY_SUBGROUP_WIDTH", "32"), ("_GOLDY_PRECISE_MATH", "1")],
+                    &[],
+                    crate::OptimizationLevel::Default,
+                )
+                .unwrap_or_else(|e| panic!("{name} MatchRecorded Metal MSL compile failed: {e:#}"));
+            let msl_precise = precise.shader.as_str().expect("MSL text");
+            if name != "gemm_row_panel_f32" {
+                assert!(
+                    msl_precise.contains("simd_shuffle"),
+                    "{name} MatchRecorded MSL expected simd_shuffle:\n{msl_precise}"
+                );
+            }
+        }
     }
 }

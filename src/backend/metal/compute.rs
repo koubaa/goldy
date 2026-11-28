@@ -149,11 +149,13 @@ fn remove_retained_graph(state: &MetalState, ctx: ContextHandle, key: u64) -> Op
     let removed = state.contexts.get(&ctx)?.lock().unwrap().retained_graphs.remove(&key);
     if let Some(graph) = removed {
         if let Some(device) = state.devices.get(&device_handle) {
-            device
-                .descriptors
-                .lock()
-                .unwrap()
-                .unpin_retained_slots(graph.used_slots.iter().copied());
+            let mut registry = device.descriptors.lock().unwrap();
+            let last_seq = graph.last_submitted_seq.load(Ordering::Relaxed);
+            if last_seq > 0 {
+                registry.record_slot_usage(ctx, last_seq, graph.used_slots.iter().copied());
+            }
+            registry.unpin_retained_slots(graph.used_slots.iter().copied());
+            drop(registry);
             if let Some(row) = graph.persistent_row {
                 super::frame_table::free_persistent_row_for_device(device, row);
             }
@@ -2049,22 +2051,36 @@ fn submit_graph_inner(
                 .collect();
             Arc::<[GpuCommand]>::from(flat)
         });
+        let compiled_tape = if let Some(ref flat) = pure_compute {
+            if let Some(ld) = state.devices.get(&device_handle) {
+                let residency = resolve_context_residency(state, ctx, ld);
+                try_compile_compute_tape(state, residency, flat, allocated_persistent_row)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let graph = super::types::MetalRetainedGraph {
             commands: commands.into(),
             pure_compute,
+            compiled_tape,
             staging_data,
             persistent_row: allocated_persistent_row,
             used_slots: used_slots.clone(),
+            last_submitted_seq: Arc::new(std::sync::atomic::AtomicU64::new(signal_value)),
         };
         if let Some(sc_arc) = state.contexts.get(&ctx) {
             let replaced = sc_arc.lock().unwrap().retained_graphs.insert(key, graph);
             if let Some(old) = replaced {
                 if let Some(device) = state.devices.get(&device_handle) {
-                    device
-                        .descriptors
-                        .lock()
-                        .unwrap()
-                        .unpin_retained_slots(old.used_slots.iter().copied());
+                    let mut registry = device.descriptors.lock().unwrap();
+                    let last_seq = old.last_submitted_seq.load(Ordering::Relaxed);
+                    if last_seq > 0 {
+                        registry.record_slot_usage(ctx, last_seq, old.used_slots.iter().copied());
+                    }
+                    registry.unpin_retained_slots(old.used_slots.iter().copied());
+                    drop(registry);
                     if let Some(old_row) = old.persistent_row {
                         super::frame_table::free_persistent_row_for_device(device, old_row);
                     }
@@ -2081,6 +2097,408 @@ fn submit_graph_inner(
     }
 
     Ok(signal_value)
+}
+
+fn try_compile_compute_tape(
+    state: &MetalState,
+    residency_snapshot: Arc<super::residency::ResidencyLists>,
+    commands: &[GpuCommand],
+    persistent_row: Option<u32>,
+) -> Option<Arc<super::types::MetalCompiledComputeTape>> {
+    use super::types::{MetalCompiledComputeTape, MetalTapeOp};
+
+    let mut pipelines: Vec<mtl::ComputePipelineState> = Vec::new();
+    let mut pipeline_map: std::collections::HashMap<ComputePipelineHandle, (u32, MTLSize)> =
+        std::collections::HashMap::new();
+    let mut buffers: Vec<mtl::Buffer> = Vec::new();
+    let mut buffer_map: std::collections::HashMap<super::BufferHandle, (u32, u64)> = std::collections::HashMap::new();
+    let mut textures: Vec<mtl::Texture> = Vec::new();
+    let mut texture_map: std::collections::HashMap<super::TextureHandle, u32> = std::collections::HashMap::new();
+    let mut barrier_resources: Vec<usize> = Vec::new();
+    let mut ops: Vec<MetalTapeOp> = Vec::with_capacity(commands.len());
+
+    let mut in_compute = false;
+    let mut in_blit = false;
+    let mut current_pipeline: Option<(u32, MTLSize)> = None;
+    let mut bound_pipeline_in_encoder: Option<u32> = None;
+    let mut pending_layout: Option<PushLayout> = None;
+    let mut blit_touched_bufs: Vec<super::BufferHandle> = Vec::new();
+
+    let row_baked = persistent_row.is_some();
+    let row_base = persistent_row.unwrap_or(0) * crate::frame_table::FRAME_TABLE_ROW_STRIDE;
+
+    let mut intern_buf = |handle: super::BufferHandle| -> Option<(u32, u64)> {
+        if let Some(&entry) = buffer_map.get(&handle) {
+            return Some(entry);
+        }
+        let buf_state = state.buffers.get(&handle)?;
+        let idx = u32::try_from(buffers.len()).ok()?;
+        buffers.push(buf_state.buffer.clone());
+        buffer_map.insert(handle, (idx, buf_state.size));
+        Some((idx, buf_state.size))
+    };
+
+    macro_rules! ensure_compute_compile {
+        () => {
+            if !in_compute {
+                in_compute = true;
+                in_blit = false;
+                blit_touched_bufs.clear();
+                bound_pipeline_in_encoder = None;
+                if let Some((p_idx, _)) = current_pipeline {
+                    ops.push(MetalTapeOp::SetPipeline { pipeline_idx: p_idx });
+                    bound_pipeline_in_encoder = Some(p_idx);
+                }
+            }
+        };
+    }
+
+    for cmd in commands {
+        match cmd {
+            GpuCommand::FrameTableStaging { .. } => {}
+            GpuCommand::SetPipeline(handle) => {
+                let (p_idx, tpg) = if let Some(&cached) = pipeline_map.get(handle) {
+                    cached
+                } else {
+                    let p = state.compute_pipelines.get(handle)?;
+                    let idx = u32::try_from(pipelines.len()).ok()?;
+                    let tpg = MTLSize {
+                        width: p.workgroup_size[0] as u64,
+                        height: p.workgroup_size[1] as u64,
+                        depth: p.workgroup_size[2] as u64,
+                    };
+                    pipelines.push(p.pipeline.clone());
+                    pipeline_map.insert(*handle, (idx, tpg));
+                    (idx, tpg)
+                };
+                current_pipeline = Some((p_idx, tpg));
+                ensure_compute_compile!();
+                if bound_pipeline_in_encoder != Some(p_idx) {
+                    ops.push(MetalTapeOp::SetPipeline { pipeline_idx: p_idx });
+                    bound_pipeline_in_encoder = Some(p_idx);
+                }
+            }
+            GpuCommand::BindResourcesRaw {
+                user: raw_user,
+                frame_table_base,
+                ..
+            } => {
+                ensure_compute_compile!();
+                let mut layout = PushLayout::default();
+                shared::fill_frame_table_dispatch(&mut layout, row_base + frame_table_base, raw_user);
+                shared::set_frame_table_slots(
+                    &mut layout,
+                    crate::frame_table::FRAME_TABLE_SELECTOR_SLOT,
+                    crate::frame_table::FRAME_TABLE_DEVICE_SLOT,
+                );
+                pending_layout = Some(layout);
+            }
+            GpuCommand::Dispatch {
+                workgroups_x,
+                workgroups_y,
+                workgroups_z,
+                ..
+            } => {
+                let (_, threads_per_group) = current_pipeline?;
+                ensure_compute_compile!();
+                let (layout, has_layout) = match pending_layout.take() {
+                    Some(l) => (l, true),
+                    None => (PushLayout::default(), false),
+                };
+                ops.push(MetalTapeOp::Dispatch {
+                    layout,
+                    has_layout,
+                    threadgroups: MTLSize {
+                        width: *workgroups_x as u64,
+                        height: *workgroups_y as u64,
+                        depth: *workgroups_z as u64,
+                    },
+                    threads_per_group,
+                });
+            }
+            GpuCommand::DispatchIndirect { buffer, offset, .. } => {
+                let (_, threads_per_group) = current_pipeline?;
+                let (buffer_idx, _) = intern_buf(*buffer)?;
+                ensure_compute_compile!();
+                let (layout, has_layout) = match pending_layout.take() {
+                    Some(l) => (l, true),
+                    None => (PushLayout::default(), false),
+                };
+                ops.push(MetalTapeOp::DispatchIndirect {
+                    layout,
+                    has_layout,
+                    buffer_idx,
+                    offset: *offset,
+                    threads_per_group,
+                });
+            }
+            GpuCommand::ResourceBarrier {
+                buffers: buf_entries,
+                textures: tex_entries,
+                ..
+            } => {
+                if in_compute {
+                    let start = u32::try_from(barrier_resources.len()).ok()?;
+                    for (handle, _) in buf_entries {
+                        if let Some((buf_idx, _)) = intern_buf(*handle) {
+                            let buf_ref: &mtl::BufferRef = &buffers[buf_idx as usize];
+                            let res_ref = unsafe { std::mem::transmute::<&mtl::BufferRef, &mtl::ResourceRef>(buf_ref) };
+                            barrier_resources.push(std::ptr::from_ref(res_ref) as usize);
+                        }
+                    }
+                    for (handle, _) in tex_entries {
+                        let tex_idx = if let Some(&idx) = texture_map.get(handle) {
+                            Some(idx)
+                        } else if let Some(tex_state) = state.textures.get(handle) {
+                            let idx = u32::try_from(textures.len()).ok()?;
+                            textures.push(tex_state.texture.clone());
+                            texture_map.insert(*handle, idx);
+                            Some(idx)
+                        } else {
+                            None
+                        };
+                        if let Some(idx) = tex_idx {
+                            let tex_ref: &mtl::TextureRef = &textures[idx as usize];
+                            let res_ref =
+                                unsafe { std::mem::transmute::<&mtl::TextureRef, &mtl::ResourceRef>(tex_ref) };
+                            barrier_resources.push(std::ptr::from_ref(res_ref) as usize);
+                        }
+                    }
+                    let count = u32::try_from(barrier_resources.len()).ok()?.saturating_sub(start);
+                    if count > 0 {
+                        ops.push(MetalTapeOp::ResourceBarrier { start, count });
+                    }
+                }
+            }
+            GpuCommand::ClearBuffer { buffer, offset, size } => {
+                let (buffer_idx, buf_size) = intern_buf(*buffer)?;
+                let clear_size = if *size == 0 {
+                    buf_size.saturating_sub(*offset)
+                } else {
+                    *size
+                };
+                if clear_size > 0 {
+                    let reopen_blit = in_compute || !in_blit || blit_touched_bufs.contains(buffer);
+                    if reopen_blit {
+                        in_compute = false;
+                        in_blit = true;
+                        bound_pipeline_in_encoder = None;
+                        pending_layout = None;
+                        blit_touched_bufs.clear();
+                    }
+                    blit_touched_bufs.push(*buffer);
+                    ops.push(MetalTapeOp::ClearBuffer {
+                        reopen_blit,
+                        buffer_idx,
+                        offset: *offset,
+                        size: clear_size,
+                    });
+                }
+            }
+            GpuCommand::CopyBuffer {
+                src,
+                src_offset,
+                dst,
+                dst_offset,
+                size,
+            } => {
+                let (src_idx, src_size) = intern_buf(*src)?;
+                let (dst_idx, dst_size) = intern_buf(*dst)?;
+                if src_offset.saturating_add(*size) > src_size || dst_offset.saturating_add(*size) > dst_size {
+                    return None;
+                }
+                let mut reopen_blit = in_compute || !in_blit || blit_touched_bufs.contains(src);
+                if reopen_blit {
+                    in_compute = false;
+                    in_blit = true;
+                    bound_pipeline_in_encoder = None;
+                    pending_layout = None;
+                    blit_touched_bufs.clear();
+                }
+                blit_touched_bufs.push(*src);
+                if blit_touched_bufs.contains(dst) {
+                    reopen_blit = true;
+                    blit_touched_bufs.clear();
+                }
+                blit_touched_bufs.push(*dst);
+                ops.push(MetalTapeOp::CopyBuffer {
+                    reopen_blit,
+                    src_idx,
+                    src_offset: *src_offset,
+                    dst_idx,
+                    dst_offset: *dst_offset,
+                    size: *size,
+                });
+            }
+            _ => return None,
+        }
+    }
+
+    Some(Arc::new(MetalCompiledComputeTape {
+        residency_snapshot,
+        row_baked,
+        pipelines: pipelines.into_boxed_slice(),
+        buffers: buffers.into_boxed_slice(),
+        _textures: textures.into_boxed_slice(),
+        barrier_resources: barrier_resources.into_boxed_slice(),
+        ops: ops.into_boxed_slice(),
+    }))
+}
+
+fn record_compiled_compute_tape(
+    tape: &super::types::MetalCompiledComputeTape,
+    command_buffer: &mtl::CommandBufferRef,
+    state: &MetalState,
+    logical_device: &super::types::LogicalDevice,
+    residency: &super::residency::ResidencyLists,
+    prologue_row: Option<u32>,
+) {
+    use super::types::MetalTapeOp;
+
+    let mut compute_enc: Option<&mtl::ComputeCommandEncoderRef> = None;
+    let mut blit_enc: Option<&mtl::BlitCommandEncoderRef> = None;
+    let row_add = if tape.row_baked {
+        0
+    } else {
+        prologue_row.unwrap_or(0) * crate::frame_table::FRAME_TABLE_ROW_STRIDE
+    };
+    let base_word = crate::frame_table::dispatch_table_base_word_index();
+
+    for op in tape.ops.iter() {
+        match op {
+            MetalTapeOp::SetPipeline { pipeline_idx } => {
+                if let Some(b) = blit_enc.take() {
+                    b.end_encoding();
+                }
+                let enc = *compute_enc.get_or_insert_with(|| {
+                    begin_compute_encoder(command_buffer, None, state, logical_device, residency)
+                });
+                enc.set_compute_pipeline_state(&tape.pipelines[*pipeline_idx as usize]);
+            }
+            MetalTapeOp::Dispatch {
+                layout,
+                has_layout,
+                threadgroups,
+                threads_per_group,
+            } => {
+                if let Some(b) = blit_enc.take() {
+                    b.end_encoding();
+                }
+                let enc = *compute_enc.get_or_insert_with(|| {
+                    begin_compute_encoder(command_buffer, None, state, logical_device, residency)
+                });
+                if *has_layout {
+                    if row_add == 0 {
+                        let bytes = layout.as_bytes();
+                        enc.set_bytes(RESOURCE_SLOT_BUFFER, bytes.len() as u64, bytes.as_ptr() as *const _);
+                    } else {
+                        let mut patched = *layout;
+                        patched._reserved[base_word] = patched._reserved[base_word].wrapping_add(row_add);
+                        let bytes = patched.as_bytes();
+                        enc.set_bytes(RESOURCE_SLOT_BUFFER, bytes.len() as u64, bytes.as_ptr() as *const _);
+                    }
+                }
+                enc.dispatch_thread_groups(*threadgroups, *threads_per_group);
+            }
+            MetalTapeOp::DispatchIndirect {
+                layout,
+                has_layout,
+                buffer_idx,
+                offset,
+                threads_per_group,
+            } => {
+                if let Some(b) = blit_enc.take() {
+                    b.end_encoding();
+                }
+                let enc = *compute_enc.get_or_insert_with(|| {
+                    begin_compute_encoder(command_buffer, None, state, logical_device, residency)
+                });
+                if *has_layout {
+                    if row_add == 0 {
+                        let bytes = layout.as_bytes();
+                        enc.set_bytes(RESOURCE_SLOT_BUFFER, bytes.len() as u64, bytes.as_ptr() as *const _);
+                    } else {
+                        let mut patched = *layout;
+                        patched._reserved[base_word] = patched._reserved[base_word].wrapping_add(row_add);
+                        let bytes = patched.as_bytes();
+                        enc.set_bytes(RESOURCE_SLOT_BUFFER, bytes.len() as u64, bytes.as_ptr() as *const _);
+                    }
+                }
+                enc.dispatch_thread_groups_indirect(&tape.buffers[*buffer_idx as usize], *offset, *threads_per_group);
+            }
+            MetalTapeOp::ResourceBarrier { start, count } => {
+                if let Some(enc) = compute_enc {
+                    let s = *start as usize;
+                    let n = *count as mtl::NSUInteger;
+                    let ptr = tape.barrier_resources[s..].as_ptr().cast::<&mtl::ResourceRef>();
+                    let () = unsafe { msg_send![enc, memoryBarrierWithResources: ptr count: n] };
+                }
+            }
+            MetalTapeOp::ClearBuffer {
+                reopen_blit,
+                buffer_idx,
+                offset,
+                size,
+            } => {
+                if *reopen_blit {
+                    if let Some(c) = compute_enc.take() {
+                        c.end_encoding();
+                    }
+                    if let Some(b) = blit_enc.take() {
+                        b.end_encoding();
+                    }
+                    blit_enc = Some(command_buffer.new_blit_command_encoder());
+                }
+                let b = blit_enc.unwrap_or_else(|| {
+                    let enc = command_buffer.new_blit_command_encoder();
+                    blit_enc = Some(enc);
+                    enc
+                });
+                b.fill_buffer(
+                    &tape.buffers[*buffer_idx as usize],
+                    mtl::NSRange::new(*offset, *size),
+                    0,
+                );
+            }
+            MetalTapeOp::CopyBuffer {
+                reopen_blit,
+                src_idx,
+                src_offset,
+                dst_idx,
+                dst_offset,
+                size,
+            } => {
+                if *reopen_blit {
+                    if let Some(c) = compute_enc.take() {
+                        c.end_encoding();
+                    }
+                    if let Some(b) = blit_enc.take() {
+                        b.end_encoding();
+                    }
+                    blit_enc = Some(command_buffer.new_blit_command_encoder());
+                }
+                let b = blit_enc.unwrap_or_else(|| {
+                    let enc = command_buffer.new_blit_command_encoder();
+                    blit_enc = Some(enc);
+                    enc
+                });
+                b.copy_from_buffer(
+                    &tape.buffers[*src_idx as usize],
+                    *src_offset,
+                    &tape.buffers[*dst_idx as usize],
+                    *dst_offset,
+                    *size,
+                );
+            }
+        }
+    }
+
+    if let Some(b) = blit_enc.take() {
+        b.end_encoding();
+    }
+    if let Some(c) = compute_enc.take() {
+        c.end_encoding();
+    }
 }
 
 /// Record, submit, and retain graph commands keyed by `key` for future resubmission.
@@ -2121,7 +2539,8 @@ pub(super) fn try_resubmit_retained(
             let gpu_idle = sc.last_committed_timeline.is_none_or(|last| completed >= last);
             Ok((
                 Arc::clone(pure_compute),
-                Arc::clone(&g.used_slots),
+                g.compiled_tape.clone(),
+                Arc::clone(&g.last_submitted_seq),
                 g.persistent_row,
                 g.staging_data.clone(),
                 completed,
@@ -2130,52 +2549,91 @@ pub(super) fn try_resubmit_retained(
                 sc.timeline_event.clone(),
             ))
         } else {
-            Err((Arc::clone(&g.commands), Arc::clone(&g.used_slots)))
+            Err((
+                Arc::clone(&g.commands),
+                Arc::clone(&g.used_slots),
+                Arc::clone(&g.last_submitted_seq),
+            ))
         }
     };
 
     match lookup {
-        Ok((pure_compute, used_slots, persistent_row, staging_data, completed, gpu_idle, waiter, timeline_event)) => {
-            autoreleasepool(|| {
-                let _tz = tracy_zone!("mtl.resubmit_retained_fast");
-                if state.device_lost.load(Ordering::Relaxed) {
-                    anyhow::bail!("GPU device is lost (earlier wait timed out); refusing to submit new work");
-                }
-                let device_handle = super::context::context_device(state, ctx);
-                let ld = state
-                    .devices
-                    .get(&device_handle)
-                    .context("Invalid device handle")?
-                    .clone();
+        Ok((
+            pure_compute,
+            cached_tape,
+            last_submitted_seq,
+            persistent_row,
+            staging_data,
+            completed,
+            gpu_idle,
+            waiter,
+            timeline_event,
+        )) => autoreleasepool(|| {
+            let _tz = tracy_zone!("mtl.resubmit_retained_fast");
+            if state.device_lost.load(Ordering::Relaxed) {
+                anyhow::bail!("GPU device is lost (earlier wait timed out); refusing to submit new work");
+            }
+            let device_handle = super::context::context_device(state, ctx);
+            let ld = state
+                .devices
+                .get(&device_handle)
+                .context("Invalid device handle")?
+                .clone();
 
-                let prologue_row = if let Some(row) = persistent_row {
-                    Some(row)
-                } else if let Some(ref data) = staging_data {
-                    Some(super::frame_table::run_prologue_for_device(
-                        state,
-                        device_handle,
-                        &ld,
-                        data,
-                        completed,
-                    )?)
+            let prologue_row = if let Some(row) = persistent_row {
+                Some(row)
+            } else if let Some(ref data) = staging_data {
+                Some(super::frame_table::run_prologue_for_device(
+                    state,
+                    device_handle,
+                    &ld,
+                    data,
+                    completed,
+                )?)
+            } else {
+                None
+            };
+
+            let (capture_session, owned_command_buffer) = {
+                let capture_session = super::metal_capture::CaptureSession::start(ld.command_queue.as_ref());
+                let cb = ld.command_queue.new_command_buffer().to_owned();
+                if capture_session.is_active() {
+                    cb.set_label("goldy.capture.resubmit_retained");
+                }
+                (capture_session, cb)
+            };
+            let command_buffer_ref = owned_command_buffer.as_ref();
+            encode_wait_for_epochs(state, command_buffer_ref, sync)?;
+
+            let mut accel_uploads = Vec::new();
+            {
+                let residency = resolve_context_residency(state, ctx, &ld);
+                let can_use_tape = !state.validation.layout
+                    && !super::api_log::enabled()
+                    && !super::dispatch_timing::enabled()
+                    && !super::metal_capture::debug_groups()
+                    && !capture_session.is_active();
+                let active_tape = if can_use_tape {
+                    match cached_tape {
+                        Some(ref t) if Arc::ptr_eq(&t.residency_snapshot, &residency) => Some(Arc::clone(t)),
+                        _ => {
+                            let fresh =
+                                try_compile_compute_tape(state, Arc::clone(&residency), &pure_compute, persistent_row);
+                            if let Some(ref built) = fresh {
+                                if let Some(g) = sc_arc.lock().unwrap().retained_graphs.get_mut(&key) {
+                                    g.compiled_tape = Some(Arc::clone(built));
+                                }
+                            }
+                            fresh
+                        }
+                    }
                 } else {
                     None
                 };
 
-                let (_capture_session, owned_command_buffer) = {
-                    let capture_session = super::metal_capture::CaptureSession::start(ld.command_queue.as_ref());
-                    let cb = ld.command_queue.new_command_buffer().to_owned();
-                    if capture_session.is_active() {
-                        cb.set_label("goldy.capture.resubmit_retained");
-                    }
-                    (capture_session, cb)
-                };
-                let command_buffer_ref = owned_command_buffer.as_ref();
-                encode_wait_for_epochs(state, command_buffer_ref, sync)?;
-
-                let mut accel_uploads = Vec::new();
-                {
-                    let residency = resolve_context_residency(state, ctx, &ld);
+                if let Some(ref tape) = active_tape {
+                    record_compiled_compute_tape(tape, command_buffer_ref, state, &ld, &residency, prologue_row);
+                } else {
                     let mut belt_idx = 0usize;
                     let mut tex_idx = 0usize;
                     record_commands_to_buffer(
@@ -2193,54 +2651,53 @@ pub(super) fn try_resubmit_retained(
                         &mut accel_uploads,
                     )?;
                 }
+            }
 
-                let signal_value = super::pending_submit::preallocate_device_timeline(&ld);
-                ld.descriptors
-                    .lock()
-                    .unwrap()
-                    .record_slot_usage(ctx, signal_value, used_slots.iter().copied());
-                let host_sidecar = resolve_host_sidecar(state, sync)?;
-                super::pending_submit::enqueue_metal_commit(
-                    &ld,
-                    owned_command_buffer,
-                    signal_value,
-                    timeline_event,
-                    waiter,
-                    host_sidecar,
-                    Some(Arc::clone(&sc_arc)),
-                    "graph",
-                    false,
-                    None,
-                )?;
+            let signal_value = super::pending_submit::preallocate_device_timeline(&ld);
+            last_submitted_seq.store(signal_value, Ordering::Relaxed);
+            let host_sidecar = resolve_host_sidecar(state, sync)?;
+            super::pending_submit::enqueue_metal_commit(
+                &ld,
+                owned_command_buffer,
+                signal_value,
+                timeline_event,
+                waiter,
+                host_sidecar,
+                Some(Arc::clone(&sc_arc)),
+                "graph",
+                false,
+                None,
+            )?;
+            drop(capture_session);
 
-                if let Some(row) = prologue_row {
-                    if persistent_row == Some(row) {
-                        super::frame_table::record_persistent_submission_for_device(&ld, row, signal_value);
-                    } else {
-                        super::frame_table::record_submission_for_device(&ld, row, signal_value);
-                    }
+            if let Some(row) = prologue_row {
+                if persistent_row == Some(row) {
+                    super::frame_table::record_persistent_submission_for_device(&ld, row, signal_value);
+                } else {
+                    super::frame_table::record_submission_for_device(&ld, row, signal_value);
                 }
+            }
 
-                {
-                    let mut sc = sc_arc.lock().unwrap();
-                    sc.last_committed_timeline = Some(signal_value);
-                    sc.last_submitted_seq = signal_value;
-                    for buffer in accel_uploads.drain(..) {
-                        sc.deletion_queue
-                            .queue(signal_value, super::types::PendingDeletion::AccelUpload { buffer });
-                    }
-                    let ctx_signaled = sc.timeline_event.as_ref().signaled_value();
-                    super::drain_context_deletion_queue_up_to(&ld, &mut sc.deletion_queue, ctx_signaled);
+            {
+                let mut sc = sc_arc.lock().unwrap();
+                sc.last_committed_timeline = Some(signal_value);
+                sc.last_submitted_seq = signal_value;
+                for buffer in accel_uploads.drain(..) {
+                    sc.deletion_queue
+                        .queue(signal_value, super::types::PendingDeletion::AccelUpload { buffer });
                 }
-                let retired = super::context::device_retired(state, device_handle);
-                super::process_device_deletions_up_to(state, device_handle, retired);
-                maybe_log_mem_diag(&ld);
+                let ctx_signaled = sc.timeline_event.as_ref().signaled_value();
+                super::drain_context_deletion_queue_up_to(&ld, &mut sc.deletion_queue, ctx_signaled);
+            }
+            let retired = super::context::device_retired(state, device_handle);
+            super::process_device_deletions_up_to(state, device_handle, retired);
+            maybe_log_mem_diag(&ld);
 
-                Ok(Some(signal_value))
-            })
-        }
-        Err((commands, slots)) => {
+            Ok(Some(signal_value))
+        }),
+        Err((commands, slots, last_submitted_seq)) => {
             let tv = submit_graph_with_slots(state, ctx, &commands, None, Some(slots), sync)?;
+            last_submitted_seq.store(tv, Ordering::Relaxed);
             Ok(Some(tv))
         }
     }
