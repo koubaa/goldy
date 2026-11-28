@@ -1806,7 +1806,7 @@ fn submit_graph_inner(
 
     let mut using_persistent_row = existing_persistent_row.is_some();
     let mut allocated_persistent_row = None;
-    let prologue_row = if let Some(row) = existing_persistent_row {
+    let mut prologue_row = if let Some(row) = existing_persistent_row {
         Some(row)
     } else if let Some(ref data) = super::frame_table::extract_staging_from_graph(commands) {
         let pure_compute_no_upload = commands.iter().all(|c| match c {
