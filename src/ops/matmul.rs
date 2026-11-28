@@ -175,6 +175,15 @@ impl MatMulDesc {
         self.n
     }
 
+    /// Bytes per element of `A`, the unit of its view offset. Block-scaled codes are
+    /// bound as `u32` words.
+    pub(crate) fn a_element_bytes(&self) -> u64 {
+        match self.dtype {
+            MatMulDType::BF16 => 2,
+            MatMulDType::F32 | MatMulDType::BlockScaled => 4,
+        }
+    }
+
     pub(crate) fn flags(&self) -> u32 {
         let mut flags = 0u32;
         if self.transpose_a {
@@ -681,6 +690,7 @@ impl<'a> MatMulBuilder<'a> {
             NodeAccess::Read,
             view,
             packed_leading_dim(&self.desc, OperandKind::A),
+            self.desc.a_element_bytes(),
         ) {
             Ok(bound) => self.a = Some(bound),
             Err(msg) => self.scheme.push_record_error(msg),
@@ -697,6 +707,7 @@ impl<'a> MatMulBuilder<'a> {
             NodeAccess::Read,
             view,
             packed_leading_dim(&self.desc, OperandKind::B),
+            4,
         ) {
             Ok(bound) => self.b = Some(bound),
             Err(msg) => self.scheme.push_record_error(msg),
@@ -708,7 +719,7 @@ impl<'a> MatMulBuilder<'a> {
     /// scales, a global multiplier, or the id vector here, in kernel order.
     #[allow(private_bounds)]
     pub fn extra(mut self, buf: &impl SchemeBindable, view: MatMulView) -> Self {
-        match bind_operand(self.scheme, buf, NodeAccess::Read, view, 1) {
+        match bind_operand(self.scheme, buf, NodeAccess::Read, view, 1, 4) {
             Ok(bound) => self.extras.push(bound),
             Err(msg) => self.scheme.push_record_error(msg),
         }
@@ -729,6 +740,7 @@ impl<'a> MatMulBuilder<'a> {
             access,
             view,
             packed_leading_dim(&self.desc, OperandKind::C),
+            4,
         ) {
             Ok(bound) => self.c = Some(bound),
             Err(msg) => self.scheme.push_record_error(msg),
@@ -782,6 +794,29 @@ impl<'a> MatMulBuilder<'a> {
             ));
             return;
         }
+        if self.desc.dtype == MatMulDType::BF16 {
+            // The BF16 kernels read `indices[first]`, so `first` starts at the index view.
+            if let (Some(index), Some(ids)) = (self.desc.index.as_mut(), self.extras.first_mut()) {
+                let Some(first) = u32::try_from(ids.operand.offset_elements)
+                    .ok()
+                    .and_then(|offset| index.first.checked_add(offset))
+                else {
+                    self.scheme.push_record_error(format!(
+                        "matmul `{}`: the first index does not fit a u32 element index",
+                        self.label
+                    ));
+                    return;
+                };
+                index.first = first;
+                ids.operand.offset_elements = 0;
+            }
+        }
+        if !native {
+            if let Err(err) = fallback_user_slots(&self.desc, fallback, &a.operand, &b.operand, &c.operand) {
+                self.scheme.push_record_error(format!("matmul `{}`: {err}", self.label));
+                return;
+            }
+        }
         if fallback == MatMulFallback::GemvIndexed && self.desc.dtype == MatMulDType::F32 {
             let index_off = self
                 .extras
@@ -802,7 +837,7 @@ impl<'a> MatMulBuilder<'a> {
                     return;
                 }
             };
-            match bind_operand(self.scheme, &params, NodeAccess::Read, MatMulView::packed(), 1) {
+            match bind_operand(self.scheme, &params, NodeAccess::Read, MatMulView::packed(), 1, 4) {
                 Ok(bound) => self.extras.push(bound),
                 Err(msg) => {
                     self.scheme.push_record_error(msg);
@@ -861,12 +896,15 @@ impl<'a> MatMulBuilder<'a> {
     }
 }
 
+/// `view.offset_elements` counts elements of `elem_bytes`; a bound range or temporary
+/// starts the count at its first byte.
 fn bind_operand(
     scheme: &mut Scheme,
     bindable: &impl SchemeBindable,
     access: NodeAccess,
     view: MatMulView,
     packed_ld: u32,
+    elem_bytes: u64,
 ) -> Result<BoundOperand, String> {
     let descriptor_access = match access {
         NodeAccess::Read => crate::types::ResourceAccess::Read,
@@ -881,12 +919,12 @@ fn bind_operand(
         }
         let byte_range = bindable.temporary_byte_range();
         let base_bytes = byte_range.map_or(0, |(offset, _)| offset);
-        if !base_bytes.is_multiple_of(4) {
+        if !base_bytes.is_multiple_of(elem_bytes) {
             return Err(format!(
-                "matmul: temporary range offset {base_bytes} is not f32-aligned"
+                "matmul: temporary range offset {base_bytes} is not a multiple of the {elem_bytes}-byte element"
             ));
         }
-        let offset_elements = base_bytes / 4 + view.offset_elements;
+        let offset_elements = base_bytes / elem_bytes + view.offset_elements;
         let leading_dim = view.leading_dim.unwrap_or(packed_ld);
         if leading_dim == 0 {
             return Err("matmul: leading dimension must be greater than zero".into());
@@ -919,10 +957,12 @@ fn bind_operand(
         crate::task_graph::ResourceId::BufferRange { parent, offset, .. } => (parent, offset),
         _ => return Err("matmul: operands must be buffer parcels".into()),
     };
-    if base_bytes % 4 != 0 {
-        return Err(format!("matmul: buffer range offset {base_bytes} is not f32-aligned"));
+    if !base_bytes.is_multiple_of(elem_bytes) {
+        return Err(format!(
+            "matmul: buffer range offset {base_bytes} is not a multiple of the {elem_bytes}-byte element"
+        ));
     }
-    let offset_elements = base_bytes / 4 + view.offset_elements;
+    let offset_elements = base_bytes / elem_bytes + view.offset_elements;
     let leading_dim = view.leading_dim.unwrap_or(packed_ld);
     if leading_dim == 0 {
         return Err("matmul: leading dimension must be greater than zero".into());
@@ -980,17 +1020,37 @@ pub(crate) fn prepare_stdlib(
     })
 }
 
+/// `gemv_bf16`: `m, k, a_off, stride, slabs, first, x_off, y_off`.
+/// `gemm_bf16`: `m, n, k, a_off, b_off, c_off`. Every operand is packed.
 fn bf16_user_slots(
     desc: &MatMulDesc,
     a: &MatMulOperand,
-    _b: &MatMulOperand,
-    _c: &MatMulOperand,
+    b: &MatMulOperand,
+    c: &MatMulOperand,
 ) -> Result<Vec<u32>, GoldyError> {
+    let packed = [
+        (a, OperandKind::A, "A"),
+        (b, OperandKind::B, "B"),
+        (c, OperandKind::C, "C"),
+    ];
+    for (operand, kind, name) in packed {
+        if operand.leading_dim != packed_leading_dim(desc, kind) {
+            return Err(GoldyError::Validation(format!(
+                "matmul: a BF16 product needs a packed {name}; its leading dimension is {}",
+                operand.leading_dim
+            )));
+        }
+    }
     let (slabs, first, stride, a_off) = index_slots(desc, a)?;
+    let (b_off, c_off) = (fit_offset("B", b.offset_elements)?, fit_offset("C", c.offset_elements)?);
     if desc.n == 1 {
-        Ok(vec![desc.m, desc.k, a_off, stride, slabs, first])
+        Ok(vec![desc.m, desc.k, a_off, stride, slabs, first, b_off, c_off])
+    } else if desc.index.is_some() {
+        Err(GoldyError::Validation(
+            "matmul: an indexed BF16 product is a GEMV (n = 1)".into(),
+        ))
     } else {
-        Ok(vec![desc.m, desc.n, desc.k, a_off, stride, slabs, first])
+        Ok(vec![desc.m, desc.n, desc.k, a_off, b_off, c_off])
     }
 }
 
@@ -1068,7 +1128,12 @@ fn block_user_slots(
 
 fn index_slots(desc: &MatMulDesc, a: &MatMulOperand) -> Result<(u32, u32, u32, u32), GoldyError> {
     match desc.index {
-        Some(index) => Ok((index.slabs, index.first, index.slab_stride, 0)),
+        Some(index) => Ok((
+            index.slabs,
+            index.first,
+            index.slab_stride,
+            fit_offset("A", a.offset_elements)?,
+        )),
         None => Ok((0, 0, 0, fit_offset("A", a.offset_elements)?)),
     }
 }

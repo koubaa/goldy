@@ -191,6 +191,10 @@ fn gemv_f32_indexed(a: &[f32], x: &[f32], y: goldy::gpu::Scattered<f32>, indices
 }
 
 /// Row-major BF16 matrix times an f32 vector. Same 32-lane reduction as [`gemv_f32`].
+///
+/// `a_off` counts BF16 elements, so a matrix may start in either half of a word.
+/// `slabs != 0` adds `indices[first] * stride` to it. `x` and `y` are packed from
+/// `x_off` and `y_off`.
 #[goldy::compute(workgroup_size = [128, 1, 1])]
 fn gemv_bf16(
     bits: &[u32],
@@ -203,6 +207,8 @@ fn gemv_bf16(
     stride: u32,
     slabs: u32,
     first: u32,
+    x_off: u32,
+    y_off: u32,
 ) {
     let mut partial = goldy::gpu::workgroup_array::<f32, 128>();
     let local = goldy::gpu::local_id().x;
@@ -215,7 +221,7 @@ fn gemv_bf16(
         if slab_index >= slabs {
             ok = 0u32;
         }
-        base = slab_index * stride;
+        base = a_off + slab_index * stride;
     }
     let mut acc0 = 0.0;
     let mut acc1 = 0.0;
@@ -235,8 +241,8 @@ fn gemv_bf16(
             if (e1 & 1u32) != 0u32 {
                 h1 = w1 >> 16;
             }
-            acc0 = acc0 + goldy::gpu::as_f32(h0 << 16) * x[j];
-            acc1 = acc1 + goldy::gpu::as_f32(h1 << 16) * x[j + 32];
+            acc0 = acc0 + goldy::gpu::as_f32(h0 << 16) * x[x_off + j];
+            acc1 = acc1 + goldy::gpu::as_f32(h1 << 16) * x[x_off + j + 32];
             j = j + 64;
         }
         if j < k {
@@ -246,7 +252,7 @@ fn gemv_bf16(
             if (e0 & 1u32) != 0u32 {
                 h0 = w0 >> 16;
             }
-            acc0 = acc0 + goldy::gpu::as_f32(h0 << 16) * x[j];
+            acc0 = acc0 + goldy::gpu::as_f32(h0 << 16) * x[x_off + j];
         }
     }
     partial[local] = acc0 + acc1;
@@ -264,56 +270,44 @@ fn gemv_bf16(
         if ok == 0u32 {
             value = 0.0;
         }
-        y[row] = value;
+        y[y_off + row] = value;
     }
 }
 
-/// One thread per output. BF16 `A` is promoted inside the product.
+/// One thread per output. BF16 `A` is promoted inside the product. `a_off` counts
+/// BF16 elements; `B` and `C` are packed from `b_off` and `c_off`.
 #[goldy::compute(workgroup_size = [256, 1, 1])]
 fn gemm_bf16(
     bits: &[u32],
     b: &[f32],
     c: goldy::gpu::Scattered<f32>,
-    indices: &[u32],
     m: u32,
     n: u32,
     k: u32,
     a_off: u32,
-    stride: u32,
-    slabs: u32,
-    first: u32,
+    b_off: u32,
+    c_off: u32,
 ) {
     let idx = goldy::gpu::global_id().x;
     let total = m * n;
     if idx >= total {
         return;
     }
-    let mut ok = 1u32;
-    let mut base = a_off;
-    if slabs != 0u32 {
-        let slab_index = indices[first];
-        if slab_index >= slabs {
-            ok = 0u32;
-        }
-        base = slab_index * stride;
-    }
     let i = idx / n;
     let j = idx - i * n;
     let mut acc = 0.0;
-    if ok != 0u32 {
-        let mut p = 0u32;
-        while p < k {
-            let elem = base + i * k + p;
-            let word = bits[elem >> 1];
-            let mut half = word & 65535u32;
-            if (elem & 1u32) != 0u32 {
-                half = word >> 16;
-            }
-            acc = acc + goldy::gpu::as_f32(half << 16) * b[p * n + j];
-            p = p + 1;
+    let mut p = 0u32;
+    while p < k {
+        let elem = a_off + i * k + p;
+        let word = bits[elem >> 1];
+        let mut half = word & 65535u32;
+        if (elem & 1u32) != 0u32 {
+            half = word >> 16;
         }
+        acc = acc + goldy::gpu::as_f32(half << 16) * b[b_off + p * n + j];
+        p = p + 1;
     }
-    c[i * n + j] = acc;
+    c[c_off + i * n + j] = acc;
 }
 
 /// Block-scaled GEMV. `elem_kind` 0 is E2M1 (even column in the low nibble),
