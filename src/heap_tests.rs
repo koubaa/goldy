@@ -111,8 +111,22 @@ mod heap_tests {
         let device = make_device();
         let ctx = submission_context(&device);
 
+        // Both submits clear this one buffer, which sits in the primary heap. A
+        // buffer acquired after the big allocations would land in the overflow
+        // heap, and Metal releases a command buffer's references to it at some
+        // point after the timeline signals, so it could still keep that heap
+        // occupied when the test compacts.
+        let target = device
+            .acquire_buffer(256, BufferKind::Scattered, None, BufferFlags::empty(), None)
+            .unwrap();
+        let clear_and_submit = || {
+            let mut scheme = Scheme::new(&ctx);
+            scheme.clear_parcel(&target, 0, 256).unwrap();
+            scheme.submit().unwrap().timeline_value()
+        };
+
         // Submit trivial work so timeline advances.
-        let tv = scheme_submit_pipelined(&ctx);
+        let tv = clear_and_submit();
         ctx.wait_until(tv).unwrap();
 
         // Allocate a large buffer to create overflow.
@@ -131,7 +145,7 @@ mod heap_tests {
         drop(big_bufs);
 
         // Submit + wait so the deletion queue processes the drops.
-        let tv2 = scheme_submit_pipelined(&ctx);
+        let tv2 = clear_and_submit();
         ctx.wait_until(tv2).unwrap();
         ctx.flush_deferred_deletions();
         device.compact_overflow_heaps();
