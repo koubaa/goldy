@@ -657,16 +657,6 @@ pub(super) fn destroy(state: &mut MetalState, buffer_handle: BufferHandle) {
             (Vec::new(), base_barrier)
         };
 
-        if super::types::heap_trace() {
-            eprintln!(
-                "HEAPTRACE destroy handle={buffer_handle:?} buf={:p} len={} rc={} gpu_idle={gpu_idle} barrier={barrier} ctx_queue={} retained_slots={}",
-                foreign_types::ForeignType::as_ptr(&buffer.buffer),
-                buffer.buffer.length(),
-                super::types::retain_count(foreign_types::ForeignType::as_ptr(&buffer.buffer) as *mut objc::runtime::Object),
-                ctx_h.is_some(),
-                retained_slots.len()
-            );
-        }
         let deletion = super::types::PendingDeletion::Buffer {
             buffer: buffer.buffer,
             retained_slots,

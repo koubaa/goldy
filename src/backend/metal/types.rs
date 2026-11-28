@@ -59,16 +59,6 @@ pub const VERTEX_BUFFER_START_SLOT: u64 = 2;
 pub use super::super::shared::PushLayout;
 // TOTAL_PUSH_BYTES is available at crate::backend::shared::TOTAL_PUSH_BYTES if needed.
 
-pub(crate) fn retain_count(obj: *mut objc::runtime::Object) -> usize {
-    use objc::{msg_send, sel, sel_impl};
-    unsafe { msg_send![obj, retainCount] }
-}
-
-pub(crate) fn heap_trace() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("GOLDY_HEAP_TRACE").is_some())
-}
-
 /// Minimum primary heap size (64 MB).
 const MIN_HEAP_SIZE: u64 = 64 * 1024 * 1024;
 
@@ -147,9 +137,6 @@ impl HeapAllocator {
         if let Some(buf) = self.primary.new_buffer(size, options) {
             self.buffer_count += 1;
             self.update_high_water_mark();
-            if heap_trace() {
-                eprintln!("HEAPTRACE alloc size={size} -> primary buf={:p} :: {}", foreign_types::ForeignType::as_ptr(&buf), self.trace_state());
-            }
             return Some(buf);
         }
 
@@ -180,9 +167,6 @@ impl HeapAllocator {
                 }
                 self.buffer_count += 1;
                 self.update_high_water_mark();
-                if heap_trace() {
-                    eprintln!("HEAPTRACE alloc size={size} -> existing overflow buf={:p} :: {}", foreign_types::ForeignType::as_ptr(&buf), self.trace_state());
-                }
                 return Some(buf);
             }
         }
@@ -215,27 +199,11 @@ impl HeapAllocator {
             self.buffer_count += 1;
             self.update_high_water_mark();
         }
-        if heap_trace() {
-            eprintln!("HEAPTRACE alloc size={size} -> NEW overflow ok={} :: {}", buf.is_some(), self.trace_state());
-        }
         buf
     }
 
     pub fn has_buffers(&self) -> bool {
         self.buffer_count > 0
-    }
-
-    pub(crate) fn trace_state(&self) -> String {
-        let mut out = format!(
-            "primary used={} size={} avail={}",
-            self.primary.used_size(),
-            self.primary.size(),
-            self.primary.max_available_size_with_alignment(256)
-        );
-        for (i, h) in self.overflow.iter().enumerate() {
-            out += &format!(" | ovf{i} used={} size={}", h.used_size(), h.size());
-        }
-        out
     }
 
     /// Number of live buffers allocated from this heap hierarchy.
@@ -326,9 +294,6 @@ impl HeapAllocator {
     /// Lighter than `reset_for_frame` (no GPU idle required) — safe to call
     /// after frame cleanup has dropped retired buffers.
     pub fn compact_overflow(&mut self) {
-        if heap_trace() {
-            eprintln!("HEAPTRACE compact before :: {}", self.trace_state());
-        }
         let before = self.overflow.len();
         self.overflow.retain(|heap| heap.used_size() > 0);
         let dropped = before - self.overflow.len();
@@ -609,28 +574,7 @@ impl DeletionQueue {
     where
         F: Fn(&PendingDeletion) -> bool,
     {
-        let before = self.inner.len();
-        let drained = self.inner.drain_up_to_filtered(signaled, can_drop);
-        if heap_trace() {
-            for d in &drained {
-                if let PendingDeletion::Buffer { buffer, .. } = d {
-                    eprintln!(
-                        "HEAPTRACE free buf={:p} len={} retainCount(before release)={}",
-                        foreign_types::ForeignType::as_ptr(buffer),
-                        buffer.length(),
-                        retain_count(foreign_types::ForeignType::as_ptr(buffer) as *mut objc::runtime::Object)
-                    );
-                }
-            }
-        }
-        drop(drained);
-        if heap_trace() && before > 0 {
-            eprintln!(
-                "HEAPTRACE deletion-queue {:p} up_to={signaled} pending {before} -> {}",
-                self as *const Self,
-                self.inner.len()
-            );
-        }
+        drop(self.inner.drain_up_to_filtered(signaled, can_drop));
     }
 
     pub fn flush_all(&mut self) {
