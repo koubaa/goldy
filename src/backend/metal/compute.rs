@@ -1742,19 +1742,21 @@ pub(super) fn submit_graph(
     retain_key: Option<u64>,
     sync: Option<&SubmitSync>,
 ) -> Result<TimelineValue> {
-    submit_graph_with_slots(state, ctx, commands, retain_key, None, sync)
+    submit_graph_with_slots(state, ctx, commands, retain_key, None, None, sync)
 }
 
-/// [`submit_graph`] given `slots`, the [`graph_slot_set`] of `commands` when known.
+/// [`submit_graph`] given `slots` (the [`graph_slot_set`] of `commands` when known)
+/// and an optional pre-allocated persistent frame-table row.
 fn submit_graph_with_slots(
     state: &mut MetalState,
     ctx: ContextHandle,
     commands: &[super::super::GraphCommand],
     retain_key: Option<u64>,
     slots: Option<Arc<[MetalSlotKey]>>,
+    persistent_row: Option<u32>,
     sync: Option<&SubmitSync>,
 ) -> Result<TimelineValue> {
-    let result = autoreleasepool(|| submit_graph_inner(state, ctx, commands, retain_key, slots, sync));
+    let result = autoreleasepool(|| submit_graph_inner(state, ctx, commands, retain_key, slots, persistent_row, sync));
     result
 }
 
@@ -1764,6 +1766,7 @@ fn submit_graph_inner(
     commands: &[super::super::GraphCommand],
     retain_key: Option<u64>,
     slots: Option<Arc<[MetalSlotKey]>>,
+    existing_persistent_row: Option<u32>,
     sync: Option<&SubmitSync>,
 ) -> Result<TimelineValue> {
     let _tz = tracy_zone!("mtl.submit_graph");
@@ -1813,14 +1816,22 @@ fn submit_graph_inner(
         ),
         GraphCommand::Render { .. } => false,
     });
-    let staging_data = super::frame_table::extract_staging_from_graph(commands);
+    let staging_data = if existing_persistent_row.is_none() {
+        super::frame_table::extract_staging_from_graph(commands)
+    } else {
+        None
+    };
+    let mut using_persistent_row = existing_persistent_row.is_some();
     let mut allocated_persistent_row = None;
-    let mut prologue_row = if let Some(ref data) = staging_data {
+    let prologue_row = if let Some(row) = existing_persistent_row {
+        Some(row)
+    } else if let Some(ref data) = staging_data {
         let ld = state.devices.get(&device_handle).context("Invalid device handle")?;
         if retain_key.is_some() && pure_compute_no_upload {
             if let Some(row) = super::frame_table::try_alloc_persistent_row_for_device(state, device_handle, ld, data)?
             {
                 allocated_persistent_row = Some(row);
+                using_persistent_row = true;
                 Some(row)
             } else {
                 Some(super::frame_table::run_prologue_for_device(
@@ -2020,7 +2031,7 @@ fn submit_graph_inner(
     }
     if let Some(row) = prologue_row {
         if let Some(ld) = state.devices.get(&device_handle) {
-            if allocated_persistent_row == Some(row) {
+            if using_persistent_row {
                 super::frame_table::record_persistent_submission_for_device(ld, row, signal_value);
             } else {
                 super::frame_table::record_submission_for_device(ld, row, signal_value);
@@ -2557,6 +2568,7 @@ pub(super) fn try_resubmit_retained(
             Err((
                 Arc::clone(&g.commands),
                 Arc::clone(&g.used_slots),
+                g.persistent_row,
                 Arc::clone(&g.last_submitted_seq),
             ))
         }
@@ -2705,8 +2717,8 @@ pub(super) fn try_resubmit_retained(
 
             Ok(Some(signal_value))
         }),
-        Err((commands, slots, last_submitted_seq)) => {
-            let tv = submit_graph_with_slots(state, ctx, &commands, None, Some(slots), sync)?;
+        Err((commands, slots, persistent_row, last_submitted_seq)) => {
+            let tv = submit_graph_with_slots(state, ctx, &commands, None, Some(slots), persistent_row, sync)?;
             last_submitted_seq.store(tv, Ordering::Relaxed);
             Ok(Some(tv))
         }

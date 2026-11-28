@@ -1,12 +1,44 @@
-//! Host read claims: public CPU ownership of a parcel between gates.
+//! Host read claims: public CPU ownership of parcel or host-sink bytes between gates.
 //!
-//! `(&mut submission >> &parcel).take::<T>()` waits for the submission (and any later
-//! GPU write on the parcel), then realizes a typed view. Host-coherent media map in
-//! place; others copy through a context staging pool. CUDA fills that pool with one
-//! producer-stream DtoH into cacheable pinned host memory, then `take()` copies into
-//! an owned view. Eager sink copies and independently settled streaming identities are
-//! not part of this path. While the view lives, a later submit that writes the parcel
-//! fails rather than blocking.
+//! Two withdrawal paths produce a typed [`HostView`]:
+//!
+//! - **Direct parcel read** (`(&mut submission >> &parcel).take::<T>()` → [`PendingHostRead`]):
+//!   waits for `submission` (and any later GPU write on `parcel`), then maps host-coherent
+//!   media in place or copies through the context's readback staging pool (on CUDA, one
+//!   producer-stream DtoH into cacheable pinned host memory).
+//! - **Scheme-recorded sink read** (`(&mut submission >> &sink).take::<T>()` →
+//!   [`PendingHostSinkRead`]): [`crate::MemoryExchange::bind_host_sink`] records the
+//!   device-to-host copy inside the scheme itself, so `take()` only waits for `submission`
+//!   and borrows the already-populated host staging without submitting another copy.
+//!
+//! While a [`HostView`] (or unclaimed [`PendingHostSinkRead`]) is live, a later submit that
+//! writes the backing fails validation rather than racing or blocking.
+//!
+//! ## Non-blocking / pipelined readback
+//!
+//! [`PendingHostRead`] and [`PendingHostSinkRead`] intentionally expose blocking `take` /
+//! `take_bytes` rather than a separate `try_take` poller. To read back without stalling the
+//! host thread, hold the [`Submission`] receipt across frames and check
+//! [`Submission::is_settled`] before selecting `>>`:
+//!
+//! ```no_run
+//! # fn poll_feedback(
+//! #     pending: &mut Option<goldy::Submission>,
+//! #     counters: &goldy::Buffer,
+//! # ) -> Result<Option<u32>, goldy::GoldyError> {
+//! let Some(mut sub) = pending.take() else {
+//!     return Ok(None);
+//! };
+//! if !sub.is_settled() {
+//!     *pending = Some(sub);
+//!     return Ok(None);
+//! }
+//! let view = (&mut sub >> counters).take::<u32>()?;
+//! let first = view[0];
+//! drop(view); // release host claim before the next frame writes `counters`
+//! Ok(Some(first))
+//! # }
+//! ```
 
 use crate::backend::{GpuCommand, HostMapping};
 use crate::buffer::{Allocation, BufferSource};
@@ -21,28 +53,29 @@ use std::marker::PhantomData;
 use std::ops::{Deref, Shr};
 use std::sync::Arc;
 
-/// Selected host read, realized by [`Self::take`] or polled via [`Self::try_take`].
+/// Selected host read, realized by [`Self::take`].
 ///
-/// Dropping without `take` is a no-op (unlike exchange claims).
-#[must_use = "call take() or try_take() to realize the host view"]
+/// Dropping without `take` is a no-op (unlike exchange claims). For non-blocking
+/// readback, check [`Submission::is_settled`] before selecting `>>` so [`Self::take`]
+/// returns immediately without waiting on the GPU.
+#[must_use = "call take() to realize the host view"]
 pub struct PendingHostRead {
-    inner: Option<Result<HostReadRequest, GoldyError>>,
+    inner: Result<HostReadRequest, GoldyError>,
 }
 
 /// Selected read from a scheme-recorded [`crate::HostSink`].
 ///
-/// Selection reserves the sink slot immediately without blocking. [`Self::take`]
-/// waits for the producing submission and reads the already-populated staging;
-/// [`Self::try_take`] polls non-blockingly so the caller can keep overlapping
-/// host work while GPU execution finishes.
-#[must_use = "call take() or try_take() to realize the host view"]
+/// Selection reserves the sink parcel immediately (preventing concurrent GPU writes)
+/// and `take` waits for the producing submission before borrowing the populated staging;
+/// it never submits another GPU copy. For non-blocking polling, hold the [`Submission`]
+/// and check [`Submission::is_settled`] *before* selecting `&mut submission >> &sink`.
+#[must_use = "call take() to realize the host view"]
 pub struct PendingHostSinkRead {
-    inner: Option<Result<HostSinkReadRequest, GoldyError>>,
+    inner: Result<HostSinkReadRequest, GoldyError>,
 }
 
 struct HostSinkReadRequest {
     sink: Arc<crate::exchange::HostSinkInner>,
-    slot_idx: usize,
     ready_after: TimelineValue,
     claimed: bool,
 }
@@ -73,44 +106,13 @@ enum HostReadKind {
 impl PendingHostRead {
     pub(crate) fn from_submission(submission: &Submission, parcel: &Parcel) -> Self {
         PendingHostRead {
-            inner: Some(HostReadRequest::from_submission(submission, parcel)),
+            inner: HostReadRequest::from_submission(submission, parcel),
         }
-    }
-
-    /// Non-blocking check whether the producing submission and prior GPU writes on
-    /// this parcel have retired (or whether selection failed and `try_take` will
-    /// immediately surface the error).
-    pub fn is_ready(&self) -> bool {
-        match &self.inner {
-            Some(Ok(req)) => req.is_ready(),
-            Some(Err(_)) | None => true,
-        }
-    }
-
-    /// Realize a typed view without waiting on the producing submission if [`Self::is_ready`]
-    /// is already `true`, returning `Ok(None)` while the producing GPU work is still in flight.
-    pub fn try_take<T: bytemuck::Pod>(&mut self) -> Result<Option<HostView<T>>, GoldyError> {
-        if !self.is_ready() {
-            return Ok(None);
-        }
-        let req = self
-            .inner
-            .take()
-            .ok_or_else(|| GoldyError::Validation("host claim already taken".into()))??;
-        req.realize::<T>().map(Some)
-    }
-
-    /// Realize an untyped byte view if [`Self::is_ready`] is already `true`.
-    pub fn try_take_bytes(&mut self) -> Result<Option<HostView<u8>>, GoldyError> {
-        self.try_take::<u8>()
     }
 
     /// Wait for the gate and return a typed view of the parcel bytes.
-    pub fn take<T: bytemuck::Pod>(mut self) -> Result<HostView<T>, GoldyError> {
-        let req = self
-            .inner
-            .take()
-            .ok_or_else(|| GoldyError::Validation("host claim already taken".into()))??;
+    pub fn take<T: bytemuck::Pod>(self) -> Result<HostView<T>, GoldyError> {
+        let req = self.inner?;
         req.realize::<T>()
     }
 
@@ -133,61 +135,19 @@ impl PendingHostSinkRead {
                     "HostSink belongs to a different context than this submission"
                 )));
             }
-            let slot_idx = if sink.inner.slots.len() == 1 {
-                0
-            } else {
-                submission.host_sink_slot(sink.inner.sink_index).ok_or_else(|| {
-                    GoldyError::Backend(anyhow::anyhow!("HostSink slot was not recorded on this submission"))
-                })?
-            };
-            sink.inner.slots[slot_idx].stamp.acquire_host_claim();
+            sink.inner.stamp.acquire_host_claim();
             Ok(HostSinkReadRequest {
                 sink: Arc::clone(&sink.inner),
-                slot_idx,
                 ready_after: submission.timeline_value(),
                 claimed: true,
             })
         })();
-        Self { inner: Some(result) }
-    }
-
-    /// Non-blocking check whether the recorded sink copy has retired on the GPU.
-    ///
-    /// Returns `true` when [`Self::try_take`] can return the view immediately without
-    /// waiting on the GPU (or when selection failed and [`Self::try_take`] will surface
-    /// the error).
-    pub fn is_ready(&self) -> bool {
-        match &self.inner {
-            Some(Ok(req)) => req.is_ready(),
-            Some(Err(_)) | None => true,
-        }
-    }
-
-    /// Non-blockingly realize the recorded sink copy if [`Self::is_ready`] is `true`,
-    /// returning `Ok(None)` while the GPU copy is still in flight.
-    pub fn try_take<T: bytemuck::Pod>(&mut self) -> Result<Option<HostView<T>>, GoldyError> {
-        if !self.is_ready() {
-            return Ok(None);
-        }
-        let req = self
-            .inner
-            .take()
-            .ok_or_else(|| GoldyError::Validation("host sink claim already taken".into()))??;
-        req.realize::<T>().map(Some)
-    }
-
-    /// Non-blockingly realize the recorded sink bytes if [`Self::is_ready`] is `true`.
-    pub fn try_take_bytes(&mut self) -> Result<Option<HostView<u8>>, GoldyError> {
-        self.try_take::<u8>()
+        Self { inner: result }
     }
 
     /// Wait for the recorded sink copy and return its typed contents.
-    pub fn take<T: bytemuck::Pod>(mut self) -> Result<HostView<T>, GoldyError> {
-        let req = self
-            .inner
-            .take()
-            .ok_or_else(|| GoldyError::Validation("host sink claim already taken".into()))??;
-        req.realize::<T>()
+    pub fn take<T: bytemuck::Pod>(self) -> Result<HostView<T>, GoldyError> {
+        self.inner?.realize::<T>()
     }
 
     /// Wait for the recorded sink copy and return its bytes.
@@ -199,24 +159,12 @@ impl PendingHostSinkRead {
 impl std::fmt::Debug for PendingHostSinkRead {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PendingHostSinkRead")
-            .field("ok", &self.inner.as_ref().is_some_and(Result::is_ok))
+            .field("ok", &self.inner.is_ok())
             .finish()
     }
 }
 
 impl HostSinkReadRequest {
-    fn is_ready(&self) -> bool {
-        if self.sink.ctx.gpu_progress() < self.ready_after {
-            return false;
-        }
-        let slot = &self.sink.slots[self.slot_idx];
-        let last_write = slot.stamp.sync.lock().unwrap().last_write.clone();
-        let ready = last_write
-            .iter()
-            .all(|(context, value)| self.sink.ctx.is_epoch_ready(Epoch { context, value }));
-        ready
-    }
-
     fn realize<T: bytemuck::Pod>(mut self) -> Result<HostView<T>, GoldyError> {
         let elem = std::mem::size_of::<T>();
         let byte_size = self.sink.byte_size;
@@ -226,14 +174,13 @@ impl HostSinkReadRequest {
             )));
         }
         self.sink.ctx.wait_until(self.ready_after)?;
-        let slot = &self.sink.slots[self.slot_idx];
-        let last_write = slot.stamp.sync.lock().unwrap().last_write.clone();
+        let last_write = self.sink.stamp.sync.lock().unwrap().last_write.clone();
         for (context, value) in last_write.iter() {
             self.sink.ctx.wait_until_epoch(Epoch { context, value })?;
         }
         let mapping = {
             let backend = self.sink.ctx.runtime().inner.backend.lock().unwrap();
-            backend.readback_mapping(slot.handle)
+            backend.readback_mapping(self.sink.handle)
         };
         if let Some(mapping) = mapping {
             if byte_size > mapping.len {
@@ -244,7 +191,7 @@ impl HostSinkReadRequest {
             }
             self.claimed = false;
             return Ok(HostView {
-                stamp: Arc::clone(&slot.stamp),
+                stamp: Arc::clone(&self.sink.stamp),
                 ctx: None,
                 mapped_handle: None,
                 backing: HostViewBacking::Mapped {
@@ -259,12 +206,12 @@ impl HostSinkReadRequest {
         {
             let backend = self.sink.ctx.runtime().inner.backend.lock().unwrap();
             backend
-                .read_readback_buffer(slot.handle, bytemuck::cast_slice_mut(&mut values))
+                .read_readback_buffer(self.sink.handle, bytemuck::cast_slice_mut(&mut values))
                 .map_err(|e| self.sink.ctx.classify(e))?;
         }
         self.claimed = false;
         Ok(HostView {
-            stamp: Arc::clone(&slot.stamp),
+            stamp: Arc::clone(&self.sink.stamp),
             ctx: None,
             mapped_handle: None,
             backing: HostViewBacking::Owned(values),
@@ -276,7 +223,7 @@ impl HostSinkReadRequest {
 impl Drop for HostSinkReadRequest {
     fn drop(&mut self) {
         if self.claimed {
-            self.sink.slots[self.slot_idx].stamp.release_host_claim();
+            self.sink.stamp.release_host_claim();
         }
     }
 }
@@ -284,7 +231,7 @@ impl Drop for HostSinkReadRequest {
 impl std::fmt::Debug for PendingHostRead {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PendingHostRead")
-            .field("ok", &self.inner.as_ref().is_some_and(Result::is_ok))
+            .field("ok", &self.inner.is_ok())
             .finish()
     }
 }
@@ -349,17 +296,6 @@ impl HostReadRequest {
             stamp: parcel.stamp_handle(),
             kind,
         })
-    }
-
-    fn is_ready(&self) -> bool {
-        if self.ctx.gpu_progress() < self.ready_after {
-            return false;
-        }
-        let last_write = self.stamp.sync.lock().unwrap().last_write.clone();
-        let ready = last_write
-            .iter()
-            .all(|(context, value)| self.ctx.is_epoch_ready(Epoch { context, value }));
-        ready
     }
 
     fn wait_ready(&self) -> Result<(), GoldyError> {

@@ -150,6 +150,7 @@ fn finish_destroy(work: Box<MetalContextDestroyWork>) {
     let MetalContextDestroyWork { ctx, mut sc, ld } = *work;
     let device = sc.device;
 
+    let mut persistent_rows_to_free = Vec::new();
     {
         let mut registry = ld.descriptors.lock().unwrap();
         for (_, graph) in sc.retained_graphs.drain() {
@@ -159,9 +160,12 @@ fn finish_destroy(work: Box<MetalContextDestroyWork>) {
             }
             registry.unpin_retained_slots(graph.used_slots.iter().copied());
             if let Some(row) = graph.persistent_row {
-                super::frame_table::free_persistent_row_for_device(&ld, row);
+                persistent_rows_to_free.push(row);
             }
         }
+    }
+    for row in persistent_rows_to_free {
+        super::frame_table::free_persistent_row_for_device(&ld, row);
     }
 
     sc.retained_graphs.clear();

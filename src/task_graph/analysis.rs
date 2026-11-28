@@ -1646,7 +1646,7 @@ pub(crate) fn partition_waves_have_upload_slots(ir: &GraphIR, waves: &[Wave]) ->
             ir.nodes[ni]
                 .bindings
                 .iter()
-                .any(|b| matches!(b.resource, ResourceId::Deposit(_)) && !b.access.writes())
+                .any(|b| matches!(b.resource, ResourceId::Deposit(_)))
         })
     })
 }
@@ -2001,6 +2001,7 @@ mod tests {
         emit_waves_to_commands(ir, waves, resolver).expect("frame table row fits the test graph")
     }
 
+    use super::*;
     use crate::task_graph::ir::{DispatchDim, GroupId, GroupInfo, NodeKind, ResourceBinding, TaskNode};
     use std::sync::Arc;
 

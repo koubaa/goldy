@@ -1949,7 +1949,7 @@ fn submit_resolved_ir_partitions_replay(
                 );
                 let merged = sidecar.merge_sync(sync.as_ref());
 
-                if static_plan.partitions[part_idx].can_retain {
+                last_tv = if static_plan.partitions[part_idx].can_retain {
                     let merged_fp = merged_compute_render_fp(partition_fps[part_idx], partition_fps[part_idx + 1]);
                     let slot_key = {
                         let _tz = crate::tracy_zone!("goldy.partition_loop.upload_compute_slot_key");
@@ -1961,77 +1961,45 @@ fn submit_resolved_ir_partitions_replay(
                             &resolver,
                         )
                     };
-                    let already_retained = replay.partition_slot_keys[part_idx]
+                    let hit = if replay.partition_slot_keys[part_idx]
                         .as_ref()
-                        .is_some_and(|s| s.contains(&slot_key));
-                    if already_retained {
+                        .is_some_and(|s| s.contains(&slot_key))
+                    {
                         let _tz = crate::tracy_zone!("goldy.resubmit.upload_compute_fused");
-                        if let Some(tv) = backend_try_resubmit_retained(session, ctx, slot_key, merged.as_ref())? {
-                            last_tv = tv;
-                            result.resubmit_hits += 1;
-                            replay.record_merged_last_tvs(part_idx, last_tv);
-                            boundary.record(separate, false, last_tv);
-                            apply_partition_epoch_stamps_folded(
-                                stamp_targets,
-                                stamp_ctx,
-                                &merged_static.folded_stamps,
-                                merged_static.has_unkeyed_bindings,
-                                last_tv,
-                            );
-                            consume_partition_deposits(
-                                &static_plan.partitions[part_idx].deposit_ids,
-                                &mut deposit_claims,
-                                last_tv,
-                            );
-                            *partial_tv = last_tv;
-                            *partial = result.clone();
-                            part_idx += 2;
-                            continue;
-                        }
-                    }
-
-                    let graph_cmds = {
-                        let _tz = crate::tracy_zone!("goldy.partition_loop.upload_compute_retain_emit");
-                        let merged_waves = &cache.as_ref().unwrap().schedule.waves[merged_static.wave_range.clone()];
-                        analysis::emit_graph_commands_for_waves(ir, merged_waves, Some(&resolver))?
+                        backend_try_resubmit_retained(session, ctx, slot_key, merged.as_ref())?
+                    } else {
+                        None
                     };
-                    let _tz = crate::tracy_zone!("goldy.submit_partition.upload_compute_record");
-                    ensure_partition_retired_before_rerecord(session, context, replay.partition_last_tv[part_idx])?;
-                    last_tv = backend_submit_graph_and_retain(session, ctx, &graph_cmds, slot_key, merged.as_ref())?;
-                    replay.partition_slot_keys[part_idx]
-                        .get_or_insert_with(std::collections::HashSet::new)
-                        .insert(slot_key);
-                    replay.install_keys(context, &[part_idx, part_idx + 1], merged_fp);
-                    replay.record_merged_last_tvs(part_idx, last_tv);
-                    result.records += 1;
-                    boundary.record(separate, false, last_tv);
-                    apply_partition_epoch_stamps_folded(
-                        stamp_targets,
-                        stamp_ctx,
-                        &merged_static.folded_stamps,
-                        merged_static.has_unkeyed_bindings,
-                        last_tv,
-                    );
-                    consume_partition_deposits(
-                        &static_plan.partitions[part_idx].deposit_ids,
-                        &mut deposit_claims,
-                        last_tv,
-                    );
-                    *partial_tv = last_tv;
-                    *partial = result.clone();
-                    part_idx += 2;
-                    continue;
-                }
-
-                let merged_waves = &cache.as_ref().unwrap().schedule.waves[merged_static.wave_range.clone()];
-                let cmds = {
-                    let _tz = crate::tracy_zone!("goldy.partition_loop.upload_compute_emit");
-                    analysis::emit_waves_to_commands(ir, merged_waves, Some(&resolver))?
+                    if let Some(tv) = hit {
+                        result.resubmit_hits += 1;
+                        tv
+                    } else {
+                        let graph_cmds = {
+                            let _tz = crate::tracy_zone!("goldy.partition_loop.upload_compute_retain_emit");
+                            let merged_waves =
+                                &cache.as_ref().unwrap().schedule.waves[merged_static.wave_range.clone()];
+                            analysis::emit_graph_commands_for_waves(ir, merged_waves, Some(&resolver))?
+                        };
+                        let _tz = crate::tracy_zone!("goldy.submit_partition.upload_compute_record");
+                        ensure_partition_retired_before_rerecord(session, context, replay.partition_last_tv[part_idx])?;
+                        let tv = backend_submit_graph_and_retain(session, ctx, &graph_cmds, slot_key, merged.as_ref())?;
+                        replay.partition_slot_keys[part_idx]
+                            .get_or_insert_with(std::collections::HashSet::new)
+                            .insert(slot_key);
+                        replay.install_keys(context, &[part_idx, part_idx + 1], merged_fp);
+                        result.records += 1;
+                        tv
+                    }
+                } else {
+                    let merged_waves = &cache.as_ref().unwrap().schedule.waves[merged_static.wave_range.clone()];
+                    let cmds = {
+                        let _tz = crate::tracy_zone!("goldy.partition_loop.upload_compute_emit");
+                        analysis::emit_waves_to_commands(ir, merged_waves, Some(&resolver))?
+                    };
+                    let _tz = crate::tracy_zone!("goldy.submit_partition.upload_compute_fused");
+                    backend_submit_standalone(session, ctx, &cmds, merged.as_ref())?
                 };
-                let _tz = crate::tracy_zone!("goldy.submit_partition.upload_compute_fused");
-                last_tv = backend_submit_standalone(session, ctx, &cmds, merged.as_ref())?;
-                replay.record_last_tv(part_idx, last_tv);
-                replay.record_last_tv(part_idx + 1, last_tv);
+                replay.record_merged_last_tvs(part_idx, last_tv);
                 boundary.record(separate, false, last_tv);
                 apply_partition_epoch_stamps_folded(
                     stamp_targets,
@@ -2040,7 +2008,7 @@ fn submit_resolved_ir_partitions_replay(
                     merged_static.has_unkeyed_bindings,
                     last_tv,
                 );
-                consume_waves_deposits(ir, merged_waves, &mut deposit_claims, last_tv);
+                consume_partition_deposits(&merged_static.combined_deposit_ids, &mut deposit_claims, last_tv);
                 *partial_tv = last_tv;
                 *partial = result.clone();
                 part_idx += 2;
