@@ -702,6 +702,128 @@ fn automatic_case(
     Ok(())
 }
 
+/// The stages each region and each rejected run of the automatic plan cover, by label,
+/// with the rejection's reason.
+type Plan = (Vec<Vec<String>>, Vec<(Vec<String>, FusionRejection)>);
+
+fn plan(device: &Runtime, k: &Kernels, spec: &ChainSpec, policy: ArithmeticPolicy) -> Result<Plan, TestCaseError> {
+    let pool = pool(device, &pool_data(spec.seed))?;
+    let ctx = device.create_context().map_err(fail)?;
+    let mut scheme = Scheme::new(&ctx);
+    scheme.set_automatic_fusion(true);
+    scheme.set_arithmetic_policy(policy);
+    record(&mut scheme, k, spec, &pool)?;
+    for _ in 0..3 {
+        drop(scheme.submit().map_err(fail)?);
+        goldy::test_support::wait_for_fusion_compiles(&mut scheme);
+    }
+    let report = scheme.fusion_report();
+    let labels = |l: &[goldy::SchemeLabel]| l.iter().map(|l| l.as_str().to_string()).collect::<Vec<_>>();
+    Ok((
+        report.regions.iter().map(|r| labels(&r.labels)).collect(),
+        report
+            .rejected
+            .iter()
+            .map(|r| (labels(&r.labels), r.reason.clone()))
+            .collect(),
+    ))
+}
+
+/// The stages a run of labels covers.
+fn span(labels: &[String]) -> std::ops::Range<usize> {
+    let stage = |l: &String| l.trim_start_matches("stage").parse::<usize>().expect("a stage label");
+    stage(&labels[0])..stage(labels.last().expect("a run has stages")) + 1
+}
+
+/// The first stage of `run`, counted from its start, that reads a value an earlier
+/// stage of `run` writes: what a compiler contracting across statements may fuse.
+fn carried(spec: &ChainSpec, run: std::ops::Range<usize>) -> Option<usize> {
+    let written = |k: usize| *args(spec, k).last().expect("a stage writes");
+    (run.start + 1..run.end)
+        .find(|&r| {
+            let a = args(spec, r);
+            let read = if spec.stages[r].op.reads() == 0 {
+                &a[..]
+            } else {
+                &a[..a.len() - 1]
+            };
+            read.iter().any(|x| (run.start..r).any(|w| written(w) == *x))
+        })
+        .map(|r| r - run.start)
+}
+
+/// The same chain planned on devices whose compilers contract at each level: what
+/// matched rounding declines, and that relaxed arithmetic declines nothing for it.
+/// Returns whether the levels that decline declined something.
+fn contraction_case(devices: &[(FpContraction, Runtime, Kernels)], spec: &ChainSpec) -> Result<bool, TestCaseError> {
+    let (_, never_device, never_kernels) = &devices[0];
+    let never = plan(never_device, never_kernels, spec, ArithmeticPolicy::MatchRecorded)?;
+    let contraction = |r: &FusionRejection| matches!(r, FusionRejection::Contraction { .. });
+    prop_assert!(!never.1.iter().any(|(_, r)| contraction(r)), "{:?}", never);
+    let mut declined = true;
+    for (level, device, k) in devices {
+        let relaxed = plan(device, k, spec, ArithmeticPolicy::Relaxed)?;
+        prop_assert_eq!(&relaxed, &never, "{:?} relaxed", level);
+        let exact = plan(device, k, spec, ArithmeticPolicy::MatchRecorded)?;
+        match level {
+            FpContraction::Never | FpContraction::Expression => prop_assert_eq!(&exact, &never, "{:?}", level),
+            FpContraction::Unmarked => {
+                for region in &exact.0 {
+                    prop_assert_eq!(carried(spec, span(region)), None, "{:?} carries a float", region);
+                }
+                for (run, reason) in &exact.1 {
+                    if let FusionRejection::Contraction { stage } = reason {
+                        prop_assert_eq!(carried(spec, span(run)), Some(*stage), "{:?}", run);
+                    }
+                }
+                let carries = never.0.iter().any(|r| carried(spec, span(r)).is_some());
+                declined &= !carries || exact.1.iter().any(|(_, r)| contraction(r));
+            }
+            _ => {
+                prop_assert!(exact.0.is_empty(), "{:?} fused {:?}", level, exact.0);
+                for region in &never.0 {
+                    let pair = vec![region[0].clone(), region[1].clone()];
+                    let rejected = (pair, FusionRejection::Contraction { stage: 1 });
+                    prop_assert!(exact.1.contains(&rejected), "{:?}: {:?}", level, exact.1);
+                }
+                declined &= !never.0.is_empty();
+            }
+        }
+    }
+    Ok(declined)
+}
+
+/// [`contraction_case`] on a mock device at each contraction level, so every runner
+/// plans for every device.
+fn contraction_trial() -> anyhow::Result<()> {
+    use FpContraction::{Anywhere, Expression, Never, Unmarked};
+    let devices = [Never, Expression, Unmarked, Anywhere]
+        .into_iter()
+        .map(|level| {
+            let device = goldy::test_support::mock_runtime_contracting(level);
+            let device = Arc::try_unwrap(device).map_err(|_| anyhow::anyhow!("a fresh mock is unshared"))?;
+            let kernels = Kernels::new(&device)?;
+            Ok((level, device, kernels))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let declined = Cell::new(0u32);
+    check(
+        "automatic_declines_what_the_device_may_contract",
+        32,
+        chain(true),
+        |spec| {
+            declined.set(declined.get() + u32::from(contraction_case(&devices, &spec)?));
+            Ok(())
+        },
+    )?;
+    anyhow::ensure!(
+        declined.get() * 4 >= cases(32),
+        "only {} chains were declined",
+        declined.get()
+    );
+    Ok(())
+}
+
 pub(super) fn main() {
     let mut args = libtest_mimic::Arguments::from_args();
     let instance = Instance::new().expect("instance");
@@ -718,6 +840,9 @@ pub(super) fn main() {
         libtest_mimic::Trial::test(name, move || Ok(test(&device, &kernels)?))
     };
     let tests = vec![
+        libtest_mimic::Trial::test("automatic_declines_what_the_device_may_contract", || {
+            Ok(contraction_trial()?)
+        }),
         trial("composed_random_chains_match_unfused", |device, k| {
             let fused = Cell::new(0u32);
             check("composed_random_chains_match_unfused", 24, chain(false), |spec| {

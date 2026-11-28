@@ -242,6 +242,15 @@ pub mod test_support {
         Arc::new(Runtime::from_backend(Box::new(MockBackend::new())).expect("mock device"))
     }
 
+    /// [`mock_runtime`] reporting `contraction` as its
+    /// [`crate::RuntimeCapabilities::fp_contraction`], so planning can be checked
+    /// against any device's compilers.
+    pub fn mock_runtime_contracting(contraction: crate::FpContraction) -> Arc<Runtime> {
+        let mut backend = MockBackend::new();
+        backend.fp_contraction = contraction;
+        Arc::new(Runtime::from_backend(Box::new(backend)).expect("mock device"))
+    }
+
     /// Realize a host claim as `u32` elements (test helper replacing withdraw consume).
     pub fn take_u32(submission: &mut crate::Submission, parcel: &crate::Parcel) -> Vec<u32> {
         (submission >> parcel).take::<u32>().expect("host take u32").to_vec()
