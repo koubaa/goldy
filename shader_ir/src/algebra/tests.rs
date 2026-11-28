@@ -383,6 +383,34 @@ fn validation_rejects_ill_formed_regions() {
 }
 
 #[test]
+fn substitution_does_not_capture_reader_indices() {
+    let n = 4;
+    let mut r = Region::new();
+    let i = r.index("i");
+    let j = r.index("j");
+    let x = r.input("x", &[n, n], Storage::packed(ParcelId(0), &[n, n]));
+    let p = r.temporary("p", &[n], &[i], Term::sum(j, n, Term::read(x, [i, j])));
+    let y = r.output(
+        "y",
+        &[n],
+        &[j],
+        Term::read(p, [j]) * Term::index_value(j),
+        Storage::packed(ParcelId(1), &[n]),
+    );
+    let env = Environment::new()
+        .with_parcel(ParcelId(0), data(3, n * n))
+        .with_parcel(ParcelId(1), vec![0.0; n as usize]);
+
+    let fused = rewritten(&r, |f| assert_eq!(f.inline_temporaries(), 1));
+    assert!(
+        !fused.show_definition(y).unwrap().contains("x[j, j]"),
+        "{}",
+        fused.show_definition(y).unwrap()
+    );
+    assert_exact(&r, &fused, &env);
+}
+
+#[test]
 fn substitution_keeps_guarded_reads_valid() {
     // `c` concatenates even elements of `a` and `b`; substituting it at constant and strided rows leaves
     // guards like `0 < 2` and `i * 2 + 1 < 2`, whose untaken branches read out of range.
