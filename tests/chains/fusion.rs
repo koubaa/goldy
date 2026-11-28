@@ -347,10 +347,17 @@ impl Bounded {
 const U: f64 = f32::EPSILON as f64 / 2.0;
 const TINY: f64 = 4.0 * f32::MIN_POSITIVE as f64;
 
+/// A result whose rounding may overflow is out of range for every stage after it: the
+/// device stores infinity, which a later scale by a small factor keeps infinite.
 fn rounded(v: f64, e: f64) -> Bounded {
-    Bounded {
+    let b = Bounded {
         v,
         e: e + U * v.abs() * (1.0 + 1.0e-9) + TINY,
+    };
+    if b.in_range() {
+        b
+    } else {
+        Bounded { v, e: f64::INFINITY }
     }
 }
 

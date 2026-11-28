@@ -341,10 +341,17 @@ impl Bounded {
         }
     }
 
+    /// A result whose rounding may overflow is out of range for every step after it:
+    /// the device stores infinity, which a later product by a small factor keeps.
     fn rounded(v: f64, e: f64) -> Self {
-        Self {
+        let b = Self {
             v,
             e: e + gamma(1) * v.abs() + TINY,
+        };
+        if b.in_range() {
+            b
+        } else {
+            Self { v, e: f64::INFINITY }
         }
     }
 
