@@ -1646,6 +1646,14 @@ impl GpuBackend for VulkanBackend {
         types::MAX_BINDLESS_RESOURCES
     }
 
+    fn limit_storage_binding_range(&mut self, device_handle: DeviceHandle, bytes: u64) {
+        if let Some(device) = self.state.devices.get(&device_handle) {
+            device
+                .storage_binding_range
+                .fetch_min(bytes, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     fn max_submission_contexts(&self, device_handle: DeviceHandle) -> u32 {
         self.state
             .devices

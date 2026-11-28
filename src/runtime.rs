@@ -255,7 +255,17 @@ pub struct RuntimeDescriptor {
     /// `GOLDY_PARTITION_SPLIT` overrides this when it parses as `none`, `barrier`,
     /// `overlap`, or `overlap:<head>,<growth>`. An unrecognized value is logged and ignored.
     pub compute_partition_split: Option<ComputePartitionSplit>,
+
+    /// Bytes one storage binding may address, when below the adapter's
+    /// [`RuntimeCapabilities::storage_binding_range`]. At least 4096.
+    ///
+    /// Buffers larger than the effective range bind through windows of it, so a
+    /// small value runs those paths on any adapter.
+    pub storage_binding_range: Option<u64>,
 }
+
+/// The smallest [`RuntimeDescriptor::storage_binding_range`].
+const MIN_STORAGE_BINDING_RANGE: u64 = 4096;
 
 pub(crate) struct AdapterInner {
     backend: Arc<Mutex<Box<dyn GpuBackend>>>,
@@ -292,9 +302,19 @@ impl Adapter {
     pub fn request_runtime(&self, desc: &RuntimeDescriptor) -> Result<Runtime> {
         let compute_partition_split =
             resolve_compute_partition_split(self.inner.caps.compute_partition_split, desc.compute_partition_split);
+        let storage_binding_range = match desc.storage_binding_range {
+            Some(bytes) if bytes < MIN_STORAGE_BINDING_RANGE => {
+                anyhow::bail!("storage_binding_range {bytes} is below {MIN_STORAGE_BINDING_RANGE} bytes")
+            }
+            Some(bytes) => bytes.min(self.inner.caps.storage_binding_range),
+            None => self.inner.caps.storage_binding_range,
+        };
         tracing::debug!(adapter_id = self.inner.info.id, "Creating device for adapter");
         let mut backend = self.inner.backend.lock().unwrap();
         let handle = backend.create_device(self.inner.info.id)?;
+        if storage_binding_range < self.inner.caps.storage_binding_range {
+            backend.limit_storage_binding_range(handle, storage_binding_range);
+        }
         let validation = backend.validation();
 
         #[cfg(all(feature = "dx12", target_os = "windows"))]
@@ -331,6 +351,7 @@ impl Adapter {
                 shared_kernels: Arc::default(),
                 validation,
                 compute_partition_split,
+                storage_binding_range,
             }),
         })
     }
@@ -540,6 +561,13 @@ pub struct RuntimeCapabilities {
     /// whatever this exposes, so fused results stay bit-identical to the recorded
     /// dispatches. Unknown devices report [`crate::FpContraction::Anywhere`].
     pub fp_contraction: crate::FpContraction,
+
+    /// Bytes one storage-buffer binding may address (Vulkan `maxStorageBufferRange`).
+    /// `u64::MAX` where bindings are unbounded.
+    ///
+    /// A larger buffer binds through windows of this range; see
+    /// [`Runtime::storage_binding_range`].
+    pub storage_binding_range: u64,
 }
 
 impl Default for RuntimeCapabilities {
@@ -570,6 +598,7 @@ impl Default for RuntimeCapabilities {
             subgroup_width: None,
             matrix_multiply: false,
             fp_contraction: crate::FpContraction::Anywhere,
+            storage_binding_range: u64::MAX,
         }
     }
 }
@@ -628,6 +657,8 @@ pub(crate) struct DeviceInner {
     pub(crate) validation: Validation,
     /// Partition policy for this runtime. See [`resolve_compute_partition_split`].
     compute_partition_split: ComputePartitionSplit,
+    /// Bytes one storage binding addresses on this runtime. See [`Runtime::storage_binding_range`].
+    storage_binding_range: u64,
 }
 
 /// Kernels compiled once for every context on a runtime.
@@ -817,6 +848,7 @@ impl Runtime {
                 shared_kernels: Arc::clone(&self.inner.shared_kernels),
                 validation: self.inner.validation,
                 compute_partition_split: self.inner.compute_partition_split,
+                storage_binding_range: self.inner.storage_binding_range,
             }),
         }
     }
@@ -1181,7 +1213,18 @@ impl Runtime {
     pub fn capabilities(&self) -> RuntimeCapabilities {
         let mut caps = self.inner.adapter.capabilities();
         caps.compute_partition_split = self.inner.compute_partition_split;
+        caps.storage_binding_range = self.inner.storage_binding_range;
         caps
+    }
+
+    /// Bytes one storage binding addresses on this runtime: the adapter's
+    /// [`RuntimeCapabilities::storage_binding_range`], or the smaller
+    /// [`RuntimeDescriptor::storage_binding_range`].
+    ///
+    /// A buffer larger than this binds through overlapping windows of it, each starting
+    /// half a range after the last, so any span of up to half the range has one.
+    pub fn storage_binding_range(&self) -> u64 {
+        self.inner.storage_binding_range
     }
 
     // --- Shader Library Management ---
@@ -1370,6 +1413,7 @@ impl Runtime {
         };
         let caps = backend.lock().unwrap().adapter_capabilities(adapter_info.id);
         let compute_partition_split = resolve_compute_partition_split(caps.compute_partition_split, None);
+        let storage_binding_range = caps.storage_binding_range;
         let adapter = Adapter {
             inner: Arc::new(AdapterInner {
                 backend: Arc::clone(&backend),
@@ -1398,6 +1442,7 @@ impl Runtime {
                 shared_kernels: Arc::default(),
                 validation,
                 compute_partition_split,
+                storage_binding_range,
             }),
         })
     }

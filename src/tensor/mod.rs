@@ -8,9 +8,10 @@
 //! Views are metadata lenses: they never mint a new ownership identity. Binding a
 //! view claims a conservative buffer-range envelope (or the parent buffer) so
 //! aliases remain visible to Goldy, while the shader bindless slot is the parent
-//! parcel.
+//! parcel's — or, for a buffer past [`crate::Runtime::storage_binding_range`], the
+//! window of it the view starts in, with the view's offsets counted from that window.
 
-mod bind;
+pub(crate) mod bind;
 mod dtype;
 mod kernels;
 mod layout;
