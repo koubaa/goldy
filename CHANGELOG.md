@@ -335,11 +335,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **No MPS on a paravirtual Apple GPU** — a virtual machine's Metal device, such as
-  the one on GitHub's macOS runners, is not one `MPSMatrixMultiplication` supports:
-  its kernels encode and write nothing, so a GEMM above the Apple library threshold
-  (`n ≥ 4` and `m·n·k ≥ 131072`) left its output untouched. On that device, matmuls now
-  run on the Goldy stdlib kernels.
+- **MPS only on devices it supports** — Metal sent a GEMM above the Apple library
+  threshold (`n ≥ 4` and `m·n·k ≥ 131072`) to `MPSMatrixMultiplication` on any device.
+  On a device MPS does not support, such as the virtual GPU of GitHub's macOS runners,
+  its kernels encode and write nothing, so the output was left untouched. The new
+  `RuntimeCapabilities::library_matmul` reports Apple's `MPSSupportsMTLDevice` on
+  Metal (and `true` on CUDA), and matmuls run on the library only where it is set.
+  Code that builds `RuntimeCapabilities` with a struct literal needs the field or
+  `..Default::default()`.
 - **Exact fusion keeps functions apart** — a semantic region under `MatchRecorded` left
   `exp`, `log`, `sqrt`, `sin` and `cos` unmarked, so the device could simplify one with
   the function reading it once fusion joined them: lavapipe compiled a fused

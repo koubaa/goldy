@@ -110,6 +110,7 @@ pub(super) fn adapter_capabilities(
         caps.ray_tracing_pipelines = false;
         caps.mesh_shaders = facts.mesh_shaders();
         caps.amplification_shaders = facts.mesh_shaders();
+        caps.library_matmul = super::matmul::supported(device);
     }
     caps
 }

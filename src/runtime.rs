@@ -288,6 +288,10 @@ impl Adapter {
         self.inner.caps.clone()
     }
 
+    pub(crate) fn library_matmul(&self) -> bool {
+        self.inner.caps.library_matmul
+    }
+
     /// Create a logical [`Runtime`] on this adapter.
     pub fn request_runtime(&self, desc: &RuntimeDescriptor) -> Result<Runtime> {
         let compute_partition_split =
@@ -541,6 +545,12 @@ pub struct RuntimeCapabilities {
     /// whatever this exposes, so fused results stay bit-identical to the recorded
     /// dispatches. Unknown devices report [`crate::FpContraction::Anywhere`].
     pub fp_contraction: crate::FpContraction,
+
+    /// Whether matmuls may run on the backend's own library: cuBLAS on CUDA, and Metal
+    /// Performance Shaders on a Metal device that Apple's
+    /// [`MPSSupportsMTLDevice`](https://developer.apple.com/documentation/metalperformanceshaders/mpssupportsmtldevice(_:))
+    /// reports as supported. Otherwise every matmul runs on Goldy stdlib kernels.
+    pub library_matmul: bool,
 }
 
 impl Default for RuntimeCapabilities {
@@ -571,6 +581,7 @@ impl Default for RuntimeCapabilities {
             subgroup_width: None,
             matrix_multiply: false,
             fp_contraction: crate::FpContraction::Anywhere,
+            library_matmul: false,
         }
     }
 }

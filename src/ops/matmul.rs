@@ -347,10 +347,6 @@ fn env_policy() -> MatMulPolicy {
     }
 }
 
-pub(crate) fn backend_has_native(backend: BackendType) -> bool {
-    matches!(backend, BackendType::Cuda | BackendType::Metal)
-}
-
 /// Goldy stdlib kernel that realizes a non-native MatMul node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum MatMulFallback {
@@ -497,32 +493,29 @@ impl MatMulTuning {
 ///
 /// `stdlib_gemm_ok` says `matmul_f32` can realize a node that is not a stdlib GEMV
 /// (identity epilogue, packed operands); the default policy never routes a node to
-/// a stdlib kernel that cannot run it.
+/// a stdlib kernel that cannot run it. `library` is the device's
+/// [`crate::RuntimeCapabilities::library_matmul`].
 pub(crate) fn use_native(
     backend: BackendType,
     adapter_name: &str,
+    library: bool,
     desc: &MatMulDesc,
     fallback: MatMulFallback,
     stdlib_gemm_ok: bool,
 ) -> bool {
-    // A virtual machine's paravirtual Apple GPU is one MPS does not support
-    // (`MPSSupportsMTLDevice` is false); its kernels encode but write nothing.
-    if backend == BackendType::Metal && adapter_name.to_lowercase().contains("paravirtual") {
-        return false;
-    }
     let tuning = MatMulTuning::resolve(MatMulHardware::detect(backend, adapter_name));
-    use_native_with(env_policy(), tuning, backend, desc, fallback, stdlib_gemm_ok)
+    use_native_with(env_policy(), tuning, library, desc, fallback, stdlib_gemm_ok)
 }
 
 fn use_native_with(
     policy: MatMulPolicy,
     tuning: MatMulTuning,
-    backend: BackendType,
+    library: bool,
     desc: &MatMulDesc,
     fallback: MatMulFallback,
     stdlib_gemm_ok: bool,
 ) -> bool {
-    if !backend_has_native(backend) || desc.dtype != MatMulDType::F32 || desc.index.is_some() {
+    if !library || desc.dtype != MatMulDType::F32 || desc.index.is_some() {
         return false;
     }
     match policy {
@@ -773,6 +766,7 @@ impl<'a> MatMulBuilder<'a> {
         let native = use_native(
             self.scheme.backend_type(),
             &self.scheme.adapter_name(),
+            self.scheme.library_matmul(),
             &self.desc,
             fallback,
             stdlib_gemm_ok,
@@ -1159,7 +1153,7 @@ mod tests {
             use_native_with(
                 policy,
                 tuning,
-                backend,
+                matches!(backend, BackendType::Cuda | BackendType::Metal),
                 &MatMulDesc::gemm(768, n, 768),
                 fallback,
                 stdlib_ok,
@@ -1179,11 +1173,11 @@ mod tests {
 
         let m1_tuning = MatMulTuning::for_hardware(MatMulHardware::detect(metal, m1));
         assert!(
-            !use_native_with(Default, m1_tuning, metal, &MatMulDesc::gemm(18, 128, 16), Gemm, true),
+            !use_native_with(Default, m1_tuning, true, &MatMulDesc::gemm(18, 128, 16), Gemm, true),
             "tiny low-rank decode projection stays on stdlib matmul_f32"
         );
         assert!(
-            use_native_with(Default, m1_tuning, metal, &MatMulDesc::gemm(18, 128, 16), Gemm, false),
+            use_native_with(Default, m1_tuning, true, &MatMulDesc::gemm(18, 128, 16), Gemm, false),
             "non-stdlib-eligible tiny GEMM still falls back to MPS"
         );
     }
@@ -1197,12 +1191,13 @@ mod tests {
     }
 
     #[test]
-    fn the_paravirtual_apple_gpu_never_runs_mps() {
+    fn a_device_the_library_does_not_support_never_runs_it() {
+        let tuning = MatMulTuning::for_hardware(MatMulHardware::detect(BackendType::Metal, "Apple M1"));
         let desc = MatMulDesc::gemm(143, 33, 33);
-        let gemm = |name| use_native(BackendType::Metal, name, &desc, MatMulFallback::Gemm, true);
-        assert!(!gemm("Apple Paravirtual device"));
-        if env_policy() == MatMulPolicy::Default {
-            assert!(gemm("Apple M1"));
+        let route = |policy, library| use_native_with(policy, tuning, library, &desc, MatMulFallback::Gemm, true);
+        for policy in [MatMulPolicy::Default, MatMulPolicy::Library] {
+            assert!(route(policy, true));
+            assert!(!route(policy, false));
         }
     }
 }
