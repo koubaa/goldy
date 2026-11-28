@@ -223,6 +223,15 @@ pub mod test_support {
     #[cfg(all(feature = "cuda", feature = "graphics", feature = "dx12", target_os = "windows"))]
     use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
+    pub use crate::fusion_plan::SemanticRegionModel;
+
+    /// The operations each promoted semantic region of `scheme` fuses, with each parcel
+    /// located among `buffers`, so a test can evaluate a fused kernel's region in the
+    /// interpreter and compare it with what the kernel stored.
+    pub fn semantic_region_models(scheme: &crate::Scheme, buffers: &[&crate::Parcel]) -> Vec<SemanticRegionModel> {
+        scheme.semantic_region_models(buffers)
+    }
+
     /// How many fused kernels this runtime has started compiling. A cache hit
     /// does not increment it.
     pub fn fusion_compiles_started(runtime: &Runtime) -> u64 {
