@@ -205,6 +205,14 @@ fn reference(op: ReduceOp, order: Order, terms: &[f32]) -> f32 {
     }
 }
 
+/// Equal bits, both NaN, or for a max or min both zero. Rust leaves the sign and
+/// payload of a NaN that arithmetic produces unspecified, and which zero `f32::max` and
+/// `f32::min` return for `0.0` and `-0.0`, so an optimized build may differ there
+/// between the interpreter and the host fold.
+fn same(op: ReduceOp, a: f32, b: f32) -> bool {
+    a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan()) || (op != ReduceOp::Sum && a == b)
+}
+
 #[test]
 fn reduction_orders_match_reference_folds() {
     check(
@@ -217,9 +225,8 @@ fn reduction_orders_match_reference_folds() {
                     reference(spec.op, Order::Sequential, &terms),
                     reference(spec.op, spec.order, &terms),
                 );
-                prop_assert_eq!(
-                    (seq.to_bits(), lanes.to_bits()),
-                    (want.0.to_bits(), want.1.to_bits()),
+                prop_assert!(
+                    same(spec.op, seq, want.0) && same(spec.op, lanes, want.1),
                     "element {}: {:?} and {:?} for {:?}, want {:?}\n{}",
                     e,
                     seq,
