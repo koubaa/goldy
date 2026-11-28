@@ -181,6 +181,28 @@ impl<'a> Rewriter<'a> {
                     dest,
                 });
             }
+            Stmt::LaneGroupSum {
+                group,
+                n,
+                val,
+                scratch,
+                dest,
+            } => {
+                let mut reads = vec![val];
+                if let Some(index) = target_index(dest) {
+                    reads.push(index);
+                }
+                self.materialize(&reads, out);
+                let val = self.replace(val);
+                let (group, n, scratch) = (*group, *n, scratch.clone());
+                self.store(dest, Expr::LitBool(false), out, |dest, _| Stmt::LaneGroupSum {
+                    group,
+                    n,
+                    val: val.clone(),
+                    scratch: scratch.clone(),
+                    dest,
+                });
+            }
             Stmt::WorkgroupSoftmax {
                 n,
                 buf,
@@ -470,6 +492,19 @@ impl Eliminator<'_> {
                 dest,
             } => Stmt::WorkgroupReduce {
                 op: *op,
+                n: *n,
+                val: self.expr(val),
+                scratch: scratch.clone(),
+                dest: self.target(dest),
+            },
+            Stmt::LaneGroupSum {
+                group,
+                n,
+                val,
+                scratch,
+                dest,
+            } => Stmt::LaneGroupSum {
+                group: *group,
                 n: *n,
                 val: self.expr(val),
                 scratch: scratch.clone(),

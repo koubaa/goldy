@@ -99,19 +99,10 @@ fn gemv_f32(
             acc0 = acc0 + a[a_row + j] * x[x_off + j * x_stride];
         }
     }
-    partial[local] = acc0 + acc1;
-    goldy::gpu::workgroup_barrier();
-    let mut s = 16;
-    while s > 0 {
-        if lane < s {
-            partial[local] = partial[local] + partial[local + s];
-        }
-        goldy::gpu::workgroup_barrier();
-        s = s / 2;
-    }
+    let total = goldy::gpu::lane_group_sum::<32, 128>(acc0 + acc1, &mut partial);
     if lane == 0 {
         if row < m {
-            y[y_off + row * y_stride] = partial[local];
+            y[y_off + row * y_stride] = total;
         }
     }
 }
@@ -171,18 +162,9 @@ fn gemv_f32_indexed(a: &[f32], x: &[f32], y: goldy::gpu::Scattered<f32>, indices
             acc0 = acc0 + a[a_row + j] * x[x_off + j * x_elem];
         }
     }
-    partial[local] = acc0 + acc1;
-    goldy::gpu::workgroup_barrier();
-    let mut s = 16;
-    while s > 0 {
-        if lane < s {
-            partial[local] = partial[local] + partial[local + s];
-        }
-        goldy::gpu::workgroup_barrier();
-        s = s / 2;
-    }
+    let total = goldy::gpu::lane_group_sum::<32, 128>(acc0 + acc1, &mut partial);
     if lane == 0 && row < m && in_batch != 0u32 {
-        let mut value = partial[local];
+        let mut value = total;
         if ok == 0u32 {
             value = 0.0;
         }
@@ -255,18 +237,9 @@ fn gemv_bf16(
             acc0 = acc0 + goldy::gpu::as_f32(h0 << 16) * x[x_off + j];
         }
     }
-    partial[local] = acc0 + acc1;
-    goldy::gpu::workgroup_barrier();
-    let mut s = 16;
-    while s > 0 {
-        if lane < s {
-            partial[local] = partial[local] + partial[local + s];
-        }
-        goldy::gpu::workgroup_barrier();
-        s = s / 2;
-    }
+    let total = goldy::gpu::lane_group_sum::<32, 128>(acc0 + acc1, &mut partial);
     if lane == 0 && row < m {
-        let mut value = partial[local];
+        let mut value = total;
         if ok == 0u32 {
             value = 0.0;
         }
@@ -497,18 +470,9 @@ fn gemv_block(
         goldy::gpu::workgroup_barrier();
         base = base + 32u32;
     }
-    partial[local] = acc;
-    goldy::gpu::workgroup_barrier();
-    let mut s = 16;
-    while s > 0 {
-        if lane < s {
-            partial[local] = partial[local] + partial[local + s];
-        }
-        goldy::gpu::workgroup_barrier();
-        s = s / 2;
-    }
+    let total = goldy::gpu::lane_group_sum::<32, 128>(acc, &mut partial);
     if lane == 0u32 && row < m {
-        let mut value = partial[local];
+        let mut value = total;
         if ok == 0u32 {
             value = 0.0;
         }
@@ -516,9 +480,345 @@ fn gemv_block(
     }
 }
 
+/// Maximum `rows` (`27` bits) packed alongside the 5-bit mode header in [`gemv_panel_f32`].
+pub const PANEL_MAX_PACKED_EXTENT: u32 = 0x07FF_FFFF;
+
+/// Cooperative 32-lane narrow-panel product for `1..=4` right-hand vectors (or `1..=4`
+/// left-hand rows when `B` is stored `[n, k]` transposed).
+///
+/// Four rows share a 128-thread workgroup; each 32-lane slice reads consecutive inner-axis
+/// elements from the unit-stride matrix operand once and accumulates all `1..=4` vectors in
+/// registers before reducing each vector with [`goldy::gpu::lane_group_sum`].
+///
+/// `rows_and_mode` packs `rows` in bits `0..27` and `mode` in bits `27..32`:
+/// - bits `0..2`: `vecs - 1` (`0..=3` for `1..=4`)
+/// - bit `2` (`4`): `swap_ab` (`0`: matrix is `a`, vectors are `b`, output is `[rows, vecs]`;
+///   `1`: matrix is `b`, vectors are `a`, output is `[vecs, rows]`)
+/// - bit `3` (`8`): `vec_transposed` (`0`: `vec[p * vec_ld + v]`; `1`: `vec[v * vec_ld + p]`)
+/// - bit `4` (`16`): `accumulate` (`beta = 1`)
+#[goldy::compute(workgroup_size = [128, 1, 1])]
+fn gemv_panel_f32(
+    a: &[f32],
+    b: &[f32],
+    c: goldy::gpu::Scattered<f32>,
+    rows_and_mode: u32,
+    k: u32,
+    mat_ld: u32,
+    vec_ld: u32,
+    out_ld: u32,
+    a_off: u32,
+    b_off: u32,
+    c_off: u32,
+) {
+    let mut partial = goldy::gpu::workgroup_array::<f32, 128>();
+    let rows = rows_and_mode & 134217727u32;
+    let mode = rows_and_mode >> 27u32;
+    let vecs = (mode & 3u32) + 1u32;
+    let swap_ab = (mode & 4u32) != 0u32;
+    let vec_transposed = (mode & 8u32) != 0u32;
+    let accumulate = (mode & 16u32) != 0u32;
+
+    let local = goldy::gpu::local_id().x;
+    let lane = local % 32u32;
+    let row = goldy::gpu::workgroup_id().x * 4u32 + local / 32u32;
+
+    let mut vec_step = 1u32;
+    let mut elem_step = vec_ld;
+    if vec_transposed {
+        vec_step = vec_ld;
+        elem_step = 1u32;
+    }
+
+    let mut a0_0 = 0.0;
+    let mut a1_0 = 0.0;
+    let mut a0_1 = 0.0;
+    let mut a1_1 = 0.0;
+    let mut a0_2 = 0.0;
+    let mut a1_2 = 0.0;
+    let mut a0_3 = 0.0;
+    let mut a1_3 = 0.0;
+
+    if row < rows {
+        if !swap_ab {
+            let m_base = a_off + row * mat_ld;
+            let mut j = lane;
+            while j + 32u32 < k {
+                let m0 = a[m_base + j];
+                let m1 = a[m_base + j + 32u32];
+                let v0 = b_off + j * elem_step;
+                let v1 = b_off + (j + 32u32) * elem_step;
+                a0_0 = a0_0 + m0 * b[v0];
+                a1_0 = a1_0 + m1 * b[v1];
+                if vecs >= 2u32 {
+                    a0_1 = a0_1 + m0 * b[v0 + vec_step];
+                    a1_1 = a1_1 + m1 * b[v1 + vec_step];
+                }
+                if vecs >= 3u32 {
+                    a0_2 = a0_2 + m0 * b[v0 + 2u32 * vec_step];
+                    a1_2 = a1_2 + m1 * b[v1 + 2u32 * vec_step];
+                }
+                if vecs >= 4u32 {
+                    a0_3 = a0_3 + m0 * b[v0 + 3u32 * vec_step];
+                    a1_3 = a1_3 + m1 * b[v1 + 3u32 * vec_step];
+                }
+                j = j + 64u32;
+            }
+            if j < k {
+                let m0 = a[m_base + j];
+                let v0 = b_off + j * elem_step;
+                a0_0 = a0_0 + m0 * b[v0];
+                if vecs >= 2u32 {
+                    a0_1 = a0_1 + m0 * b[v0 + vec_step];
+                }
+                if vecs >= 3u32 {
+                    a0_2 = a0_2 + m0 * b[v0 + 2u32 * vec_step];
+                }
+                if vecs >= 4u32 {
+                    a0_3 = a0_3 + m0 * b[v0 + 3u32 * vec_step];
+                }
+            }
+        } else {
+            let m_base = b_off + row * mat_ld;
+            let mut j = lane;
+            while j + 32u32 < k {
+                let m0 = b[m_base + j];
+                let m1 = b[m_base + j + 32u32];
+                let v0 = a_off + j * elem_step;
+                let v1 = a_off + (j + 32u32) * elem_step;
+                a0_0 = a0_0 + a[v0] * m0;
+                a1_0 = a1_0 + a[v1] * m1;
+                if vecs >= 2u32 {
+                    a0_1 = a0_1 + a[v0 + vec_step] * m0;
+                    a1_1 = a1_1 + a[v1 + vec_step] * m1;
+                }
+                if vecs >= 3u32 {
+                    a0_2 = a0_2 + a[v0 + 2u32 * vec_step] * m0;
+                    a1_2 = a1_2 + a[v1 + 2u32 * vec_step] * m1;
+                }
+                if vecs >= 4u32 {
+                    a0_3 = a0_3 + a[v0 + 3u32 * vec_step] * m0;
+                    a1_3 = a1_3 + a[v1 + 3u32 * vec_step] * m1;
+                }
+                j = j + 64u32;
+            }
+            if j < k {
+                let m0 = b[m_base + j];
+                let v0 = a_off + j * elem_step;
+                a0_0 = a0_0 + a[v0] * m0;
+                if vecs >= 2u32 {
+                    a0_1 = a0_1 + a[v0 + vec_step] * m0;
+                }
+                if vecs >= 3u32 {
+                    a0_2 = a0_2 + a[v0 + 2u32 * vec_step] * m0;
+                }
+                if vecs >= 4u32 {
+                    a0_3 = a0_3 + a[v0 + 3u32 * vec_step] * m0;
+                }
+            }
+        }
+    }
+
+    let mut s0 = goldy::gpu::lane_group_sum::<32, 128>(a0_0 + a1_0, &mut partial);
+    let mut s1 = 0.0;
+    let mut s2 = 0.0;
+    let mut s3 = 0.0;
+    if vecs >= 2u32 {
+        s1 = goldy::gpu::lane_group_sum::<32, 128>(a0_1 + a1_1, &mut partial);
+    }
+    if vecs >= 3u32 {
+        s2 = goldy::gpu::lane_group_sum::<32, 128>(a0_2 + a1_2, &mut partial);
+    }
+    if vecs >= 4u32 {
+        s3 = goldy::gpu::lane_group_sum::<32, 128>(a0_3 + a1_3, &mut partial);
+    }
+
+    if lane == 0u32 && row < rows {
+        let mut r_step = out_ld;
+        let mut v_step = 1u32;
+        if swap_ab {
+            r_step = 1u32;
+            v_step = out_ld;
+        }
+        let base = c_off + row * r_step;
+        if accumulate {
+            s0 = s0 + c[base];
+        }
+        c[base] = s0;
+        if vecs >= 2u32 {
+            let idx1 = base + v_step;
+            if accumulate {
+                s1 = s1 + c[idx1];
+            }
+            c[idx1] = s1;
+        }
+        if vecs >= 3u32 {
+            let idx2 = base + 2u32 * v_step;
+            if accumulate {
+                s2 = s2 + c[idx2];
+            }
+            c[idx2] = s2;
+        }
+        if vecs >= 4u32 {
+            let idx3 = base + 3u32 * v_step;
+            if accumulate {
+                s3 = s3 + c[idx3];
+            }
+            c[idx3] = s3;
+        }
+    }
+}
+
+/// Coalesced row-panel product `C[1..=4, n] = op(A)[1..=4, k] @ B[k, n]` when `B` is stored
+/// row-major (`!transpose_b`).
+///
+/// Threads tile across `n` so `B[p, col]` loads coalesce across consecutive threads while each
+/// load of `B[p, col]` is reused across all `1..=4` rows in registers.
+///
+/// `n_and_mode` packs `n` in bits `0..27` and `mode` in bits `27..31`:
+/// - bits `0..2`: `m - 1` (`0..=3` for `1..=4`)
+/// - bit `2` (`4`): `transpose_a`
+/// - bit `3` (`8`): `accumulate` (`beta = 1`)
+#[goldy::compute(workgroup_size = [256, 1, 1])]
+fn gemm_row_panel_f32(
+    a: &[f32],
+    b: &[f32],
+    c: goldy::gpu::Scattered<f32>,
+    n_and_mode: u32,
+    k: u32,
+    lda: u32,
+    ldb: u32,
+    ldc: u32,
+    a_off: u32,
+    b_off: u32,
+    c_off: u32,
+) {
+    let col = goldy::gpu::global_id().x;
+    let n = n_and_mode & 134217727u32;
+    if col >= n {
+        return;
+    }
+    let mode = n_and_mode >> 27u32;
+    let m = (mode & 3u32) + 1u32;
+    let transpose_a = (mode & 4u32) != 0u32;
+    let accumulate = (mode & 8u32) != 0u32;
+
+    let mut acc0 = 0.0;
+    let mut acc1 = 0.0;
+    let mut acc2 = 0.0;
+    let mut acc3 = 0.0;
+
+    if !transpose_a {
+        let mut p = 0u32;
+        while p < k {
+            let bv = b[b_off + p * ldb + col];
+            acc0 = acc0 + a[a_off + p] * bv;
+            if m >= 2u32 {
+                acc1 = acc1 + a[a_off + lda + p] * bv;
+            }
+            if m >= 3u32 {
+                acc2 = acc2 + a[a_off + 2u32 * lda + p] * bv;
+            }
+            if m >= 4u32 {
+                acc3 = acc3 + a[a_off + 3u32 * lda + p] * bv;
+            }
+            p = p + 1u32;
+        }
+    } else {
+        let mut p = 0u32;
+        while p < k {
+            let bv = b[b_off + p * ldb + col];
+            let a_row = a_off + p * lda;
+            acc0 = acc0 + a[a_row] * bv;
+            if m >= 2u32 {
+                acc1 = acc1 + a[a_row + 1u32] * bv;
+            }
+            if m >= 3u32 {
+                acc2 = acc2 + a[a_row + 2u32] * bv;
+            }
+            if m >= 4u32 {
+                acc3 = acc3 + a[a_row + 3u32] * bv;
+            }
+            p = p + 1u32;
+        }
+    }
+
+    if accumulate {
+        acc0 = acc0 + c[c_off + col];
+    }
+    c[c_off + col] = acc0;
+    if m >= 2u32 {
+        let i1 = c_off + ldc + col;
+        if accumulate {
+            acc1 = acc1 + c[i1];
+        }
+        c[i1] = acc1;
+    }
+    if m >= 3u32 {
+        let i2 = c_off + 2u32 * ldc + col;
+        if accumulate {
+            acc2 = acc2 + c[i2];
+        }
+        c[i2] = acc2;
+    }
+    if m >= 4u32 {
+        let i3 = c_off + 3u32 * ldc + col;
+        if accumulate {
+            acc3 = acc3 + c[i3];
+        }
+        c[i3] = acc3;
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn stdlib_metal_smoke_shaders() -> Vec<(&'static str, String)> {
+    fn full_source(def: goldy_shader_ir::ShaderKernel, canonical: &str) -> String {
+        let mut out = String::new();
+        for decl in &def.type_decls {
+            out.push_str(decl);
+            out.push('\n');
+        }
+        out.push_str(canonical);
+        out
+    }
+    vec![
+        (
+            "gemv_f32",
+            full_source(gemv_f32::definition().unwrap(), gemv_f32::CANONICAL_SOURCE),
+        ),
+        (
+            "gemv_f32_indexed",
+            full_source(
+                gemv_f32_indexed::definition().unwrap(),
+                gemv_f32_indexed::CANONICAL_SOURCE,
+            ),
+        ),
+        (
+            "gemv_bf16",
+            full_source(gemv_bf16::definition().unwrap(), gemv_bf16::CANONICAL_SOURCE),
+        ),
+        (
+            "gemv_block",
+            full_source(gemv_block::definition().unwrap(), gemv_block::CANONICAL_SOURCE),
+        ),
+        (
+            "gemv_panel_f32",
+            full_source(gemv_panel_f32::definition().unwrap(), gemv_panel_f32::CANONICAL_SOURCE),
+        ),
+        (
+            "gemm_row_panel_f32",
+            full_source(
+                gemm_row_panel_f32::definition().unwrap(),
+                gemm_row_panel_f32::CANONICAL_SOURCE,
+            ),
+        ),
+    ]
+}
+
 pub use gemm_bf16::Kernel as GemmBf16Kernel;
+pub use gemm_row_panel_f32::Kernel as GemmRowPanelF32Kernel;
 pub use gemv_bf16::Kernel as GemvBf16Kernel;
 pub use gemv_block::Kernel as GemvBlockKernel;
 pub use gemv_f32::Kernel as GemvF32Kernel;
 pub use gemv_f32_indexed::Kernel as GemvF32IndexedKernel;
+pub use gemv_panel_f32::Kernel as GemvPanelF32Kernel;
 pub use matmul_f32::Kernel as MatMulF32Kernel;

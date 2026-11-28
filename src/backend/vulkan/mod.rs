@@ -603,6 +603,7 @@ impl GpuBackend for VulkanBackend {
         for ctx in ctxs {
             crate::backend::destroy_context_mut(self, ctx);
         }
+        self.state.slang_compiler.flush_disk_cache();
         device::destroy(&mut self.state, device_handle);
     }
 

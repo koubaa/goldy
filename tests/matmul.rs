@@ -278,3 +278,164 @@ fn gemv_model_shapes_match_reference() {
         });
     }
 }
+
+#[test]
+fn narrow_panel_m_and_n_1_to_4_match_reference() {
+    let _gpu = gpu_lock();
+    let device = runtime();
+    let ctx = submission::submission_context(&device);
+
+    for profile in [goldy::ArithmeticPolicy::Relaxed, goldy::ArithmeticPolicy::MatchRecorded] {
+        for panel in 1u32..=4 {
+            // Case 1: Row panel C[panel, n] = A[panel, k] @ B[n, k]^T + beta * C (GemvPanel).
+            let (m, n, k) = (panel, 99u32, 263u32);
+            let a_host: Vec<f32> = (0..(m * k) as usize)
+                .map(|i| (((i * 29 + 7) % 101) as f32 - 50.0) * 0.03125)
+                .collect();
+            let b_host: Vec<f32> = (0..(n * k) as usize)
+                .map(|i| (((i * 17 + 13) % 89) as f32 - 44.0) * 0.03125)
+                .collect();
+            let init_host: Vec<f32> = (0..(m * n) as usize).map(|i| ((i % 23) as f32 - 11.0) * 0.25).collect();
+
+            for beta in [0.0f32, 1.0f32] {
+                let a = device.acquire_buffer_with_data(&a_host, BufferKind::Scattered).unwrap();
+                let b = device.acquire_buffer_with_data(&b_host, BufferKind::Scattered).unwrap();
+                let out = device
+                    .acquire_buffer_with_data(&init_host, BufferKind::Scattered)
+                    .unwrap();
+                let mut desc = MatMulDesc::gemm(m, n, k);
+                desc.transpose_b = true;
+                desc.beta = beta;
+                let mut scheme = Scheme::new(&ctx);
+                scheme.set_arithmetic_policy(profile);
+                scheme
+                    .matmul("row_panel_tb", desc)
+                    .a(&a, MatMulView::packed())
+                    .b(&b, MatMulView::packed())
+                    .out(&out, MatMulView::packed())
+                    .record();
+                let got = read_f32(&mut scheme, &out);
+                for r in 0..m as usize {
+                    for col in 0..n as usize {
+                        let mut acc = 0.0f64;
+                        for kk in 0..k as usize {
+                            acc += f64::from(a_host[r * k as usize + kk]) * f64::from(b_host[col * k as usize + kk]);
+                        }
+                        if beta != 0.0 {
+                            acc += f64::from(beta) * f64::from(init_host[r * n as usize + col]);
+                        }
+                        let actual = got[r * n as usize + col];
+                        assert!(
+                            (f64::from(actual) - acc).abs() <= 1e-3,
+                            "row_panel_tb profile={profile:?} m={m} beta={beta} ({r},{col}): got {actual}, expected {acc}"
+                        );
+                    }
+                }
+            }
+
+            // Case 2: Row panel C[panel, n] = A[panel, k] @ B[k, n] + beta * C (GemmRowPanel).
+            let (m2, n2, k2) = (panel, 301u32, 131u32);
+            let a2_host: Vec<f32> = (0..(m2 * k2) as usize)
+                .map(|i| (((i * 23 + 5) % 97) as f32 - 48.0) * 0.03125)
+                .collect();
+            let b2_host: Vec<f32> = (0..(k2 * n2) as usize)
+                .map(|i| (((i * 31 + 3) % 83) as f32 - 41.0) * 0.03125)
+                .collect();
+            let init2_host: Vec<f32> = (0..(m2 * n2) as usize)
+                .map(|i| ((i % 19) as f32 - 9.0) * 0.25)
+                .collect();
+
+            for beta in [0.0f32, 1.0f32] {
+                let a2 = device
+                    .acquire_buffer_with_data(&a2_host, BufferKind::Scattered)
+                    .unwrap();
+                let b2 = device
+                    .acquire_buffer_with_data(&b2_host, BufferKind::Scattered)
+                    .unwrap();
+                let out2 = device
+                    .acquire_buffer_with_data(&init2_host, BufferKind::Scattered)
+                    .unwrap();
+                let mut desc = MatMulDesc::gemm(m2, n2, k2);
+                desc.beta = beta;
+                let mut scheme = Scheme::new(&ctx);
+                scheme.set_arithmetic_policy(profile);
+                scheme
+                    .matmul("row_panel_nt", desc)
+                    .a(&a2, MatMulView::packed())
+                    .b(&b2, MatMulView::packed())
+                    .out(&out2, MatMulView::packed())
+                    .record();
+                let got = read_f32(&mut scheme, &out2);
+                for r in 0..m2 as usize {
+                    for col in 0..n2 as usize {
+                        let mut acc = 0.0f64;
+                        for kk in 0..k2 as usize {
+                            acc +=
+                                f64::from(a2_host[r * k2 as usize + kk]) * f64::from(b2_host[kk * n2 as usize + col]);
+                        }
+                        if beta != 0.0 {
+                            acc += f64::from(beta) * f64::from(init2_host[r * n2 as usize + col]);
+                        }
+                        let actual = got[r * n2 as usize + col];
+                        assert!(
+                            (f64::from(actual) - acc).abs() <= 1e-3,
+                            "row_panel_nt profile={profile:?} m={m2} beta={beta} ({r},{col}): got {actual}, expected {acc}"
+                        );
+                    }
+                }
+            }
+
+            // Case 3: Column panel C[m, panel] = A[m, k] @ B[k, panel] + beta * C (Gemv / GemvPanel).
+            let (m3, n3, k3) = (91u32, panel, 259u32);
+            let a3_host: Vec<f32> = (0..(m3 * k3) as usize)
+                .map(|i| (((i * 19 + 11) % 103) as f32 - 51.0) * 0.03125)
+                .collect();
+            let b3_host: Vec<f32> = (0..(k3 * n3) as usize)
+                .map(|i| (((i * 37 + 9) % 79) as f32 - 39.0) * 0.03125)
+                .collect();
+            let init3_host: Vec<f32> = (0..(m3 * n3) as usize)
+                .map(|i| ((i % 17) as f32 - 8.0) * 0.25)
+                .collect();
+
+            for beta in [0.0f32, 1.0f32] {
+                let a3 = device
+                    .acquire_buffer_with_data(&a3_host, BufferKind::Scattered)
+                    .unwrap();
+                let b3 = device
+                    .acquire_buffer_with_data(&b3_host, BufferKind::Scattered)
+                    .unwrap();
+                let out3 = device
+                    .acquire_buffer_with_data(&init3_host, BufferKind::Scattered)
+                    .unwrap();
+                let mut desc = MatMulDesc::gemm(m3, n3, k3);
+                desc.beta = beta;
+                let mut scheme = Scheme::new(&ctx);
+                scheme.set_arithmetic_policy(profile);
+                scheme
+                    .matmul("col_panel", desc)
+                    .a(&a3, MatMulView::packed())
+                    .b(&b3, MatMulView::packed())
+                    .out(&out3, MatMulView::packed())
+                    .record();
+                let got = read_f32(&mut scheme, &out3);
+                for r in 0..m3 as usize {
+                    for col in 0..n3 as usize {
+                        let mut acc = 0.0f64;
+                        for kk in 0..k3 as usize {
+                            acc +=
+                                f64::from(a3_host[r * k3 as usize + kk]) * f64::from(b3_host[kk * n3 as usize + col]);
+                        }
+                        if beta != 0.0 {
+                            acc += f64::from(beta) * f64::from(init3_host[r * n3 as usize + col]);
+                        }
+                        let actual = got[r * n3 as usize + col];
+                        assert!(
+                            (f64::from(actual) - acc).abs() <= 1e-3,
+                            "col_panel profile={profile:?} n={n3} beta={beta} ({r},{col}): got {actual}, expected {acc}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

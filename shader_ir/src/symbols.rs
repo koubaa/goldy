@@ -158,6 +158,19 @@ impl Renamer<'_> {
                 scratch: self.resolve(scratch),
                 dest: self.expr(dest),
             },
+            Stmt::LaneGroupSum {
+                group,
+                n,
+                val,
+                scratch,
+                dest,
+            } => Stmt::LaneGroupSum {
+                group: *group,
+                n: *n,
+                val: self.expr(val),
+                scratch: self.resolve(scratch),
+                dest: self.expr(dest),
+            },
             Stmt::WorkgroupSoftmax {
                 n,
                 buf,

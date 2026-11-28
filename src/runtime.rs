@@ -670,7 +670,8 @@ pub(crate) struct SharedKernels {
     /// Fused-kernel compiles, shared by every scheme on this runtime.
     pub(crate) fusion_compiles: Arc<crate::fusion_plan::CompileCache>,
     /// Lazily compiled stdlib MatMul kernels, indexed by [`crate::ops::matmul::MatMulFallback`].
-    stdlib_matmul: Mutex<[Option<Arc<crate::ops::matmul::StdlibMatMulPipelines>>; 6]>,
+    stdlib_matmul:
+        Mutex<[Option<Arc<crate::ops::matmul::StdlibMatMulPipelines>>; crate::ops::matmul::MatMulFallback::COUNT]>,
 }
 
 impl SharedKernels {
@@ -1525,6 +1526,9 @@ impl Drop for DeviceInner {
         // The placement heap is owned per-`Context` and dropped in `ContextInner::drop`,
         // which runs before this (contexts hold a `Runtime` clone, so they outlive nothing
         // but are dropped first by users tearing down renderers before devices).
+        if let Some(slang) = self.slang.get() {
+            slang.flush_disk_cache();
+        }
         if self.owns_backend_device {
             if let Ok(mut backend) = self.backend.lock() {
                 backend.destroy_device(self.handle);
