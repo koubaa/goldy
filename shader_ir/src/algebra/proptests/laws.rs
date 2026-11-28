@@ -132,3 +132,102 @@ fn substitution_is_exact() {
         Ok(())
     });
 }
+
+#[test]
+fn eliminating_dead_temporaries_is_exact() {
+    check("eliminating_dead_temporaries_is_exact", case(), |(spec, data)| {
+        let (built, env) = setup(&spec, &data)?;
+        let mut r = built.region.clone();
+        for id in defined(&r) {
+            r.substitute(id).unwrap();
+        }
+        let substituted = r.clone();
+        for id in r.eliminate_dead() {
+            let value = substituted.value(id).unwrap();
+            prop_assert_eq!(value.role, Role::Temporary);
+            prop_assert_eq!(substituted.readers(id), 0);
+        }
+        exact("eliminate_dead", &built.region, &r, &env)
+    });
+}
+
+#[test]
+fn inlining_temporaries_is_exact() {
+    check("inlining_temporaries_is_exact", case(), |(spec, data)| {
+        let (built, env) = setup(&spec, &data)?;
+        let mut r = built.region.clone();
+        r.inline_temporaries();
+        prop_assert!(r.values().all(|(_, v)| v.role != Role::Temporary));
+        exact("inline_temporaries", &built.region, &r, &env)
+    });
+}
+
+#[test]
+fn hoisting_selects_is_exact() {
+    check("hoisting_selects_is_exact", case(), |(spec, data)| {
+        let (built, env) = setup(&spec, &data)?;
+        prop_assert_eq!(Law::HoistSelect.exactness(), Exactness::Exact);
+        let mut r = built.region.clone();
+        r.inline_temporaries();
+        for id in defined(&r) {
+            r.apply(id, Law::HoistSelect).unwrap();
+        }
+        exact("HoistSelect", &built.region, &r, &env)
+    });
+}
+
+#[test]
+fn rounding_results_is_exact() {
+    check("rounding_results_is_exact", case(), |(spec, data)| {
+        let (built, env) = setup(&spec, &data)?;
+        let mut r = built.region.clone();
+        r.round_results();
+        exact("round_results", &built.region, &r, &env)
+    });
+}
+
+/// One rewrite, naming a value by its position among the defined ones.
+#[derive(Debug, Clone)]
+enum Step {
+    Substitute(u8),
+    Hoist(u8),
+    EliminateDead,
+    RoundResults,
+    InlineTemporaries,
+}
+
+fn steps() -> impl Strategy<Value = Vec<Step>> {
+    let step = prop_oneof![
+        3 => any::<u8>().prop_map(Step::Substitute),
+        2 => any::<u8>().prop_map(Step::Hoist),
+        1 => Just(Step::EliminateDead),
+        1 => Just(Step::RoundResults),
+        1 => Just(Step::InlineTemporaries),
+    ];
+    prop::collection::vec(step, 1..8)
+}
+
+#[test]
+fn rewrite_sequences_are_exact() {
+    check(
+        "rewrite_sequences_are_exact",
+        (case(), steps()),
+        |((spec, data), steps)| {
+            let (built, env) = setup(&spec, &data)?;
+            let mut r = built.region.clone();
+            for (n, step) in steps.iter().enumerate() {
+                let ids = defined(&r);
+                let pick = |k: u8| ids[k as usize % ids.len()];
+                match *step {
+                    Step::Substitute(k) => drop(r.substitute(pick(k)).unwrap()),
+                    Step::Hoist(k) => drop(r.apply(pick(k), Law::HoistSelect).unwrap()),
+                    Step::EliminateDead => drop(r.eliminate_dead()),
+                    Step::RoundResults => drop(r.round_results()),
+                    Step::InlineTemporaries => drop(r.inline_temporaries()),
+                }
+                exact(&format!("step {n} of {steps:?}"), &built.region, &r, &env)?;
+            }
+            Ok(())
+        },
+    );
+}
