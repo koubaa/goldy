@@ -6,6 +6,7 @@ use super::gen::{region, RegionSpec};
 use crate::algebra::*;
 use proptest::prelude::*;
 use proptest::test_runner::TestCaseError;
+use std::collections::BTreeMap;
 
 /// Parcel contents: a seed, how often an element is a special value, and `pos`.
 #[derive(Debug, Clone)]
@@ -41,25 +42,28 @@ fn splitmix(state: &mut u64) -> u64 {
     z ^ (z >> 31)
 }
 
-pub(super) fn env(built: &Built, data: &Data) -> Environment {
+/// Random contents for parcels of these lengths.
+pub(super) fn parcels(lengths: &[usize], data: &Data) -> BTreeMap<ParcelId, Vec<f32>> {
     let mut state = data.seed;
+    let mut element = || {
+        let r = splitmix(&mut state);
+        if data.specials > 0 && r.is_multiple_of(16 >> (data.specials - 1)) {
+            SPECIALS[(r >> 8) as usize % SPECIALS.len()]
+        } else {
+            (r >> 40) as f32 / (1u64 << 22) as f32 - 2.0
+        }
+    };
+    lengths
+        .iter()
+        .enumerate()
+        .map(|(p, &len)| (ParcelId(p as u32), (0..len).map(|_| element()).collect()))
+        .collect()
+}
+
+pub(super) fn env(built: &Built, data: &Data) -> Environment {
     let mut env = Environment::new().with_index_param(built.pos, i64::from(data.pos) % built.rows);
-    for &(s, v) in &built.scalars {
-        env = env.with_scalar(s, v);
-    }
-    for (p, &len) in built.parcels.iter().enumerate() {
-        let values = (0..len)
-            .map(|_| {
-                let r = splitmix(&mut state);
-                if data.specials > 0 && r.is_multiple_of(16 >> (data.specials - 1)) {
-                    SPECIALS[(r >> 8) as usize % SPECIALS.len()]
-                } else {
-                    (r >> 40) as f32 / (1u64 << 22) as f32 - 2.0
-                }
-            })
-            .collect();
-        env = env.with_parcel(ParcelId(p as u32), values);
-    }
+    env.scalars.extend(built.scalars.iter().copied());
+    env.parcels = parcels(&built.parcels, data);
     env
 }
 

@@ -10,6 +10,7 @@
 //! seed and the shrunk input, so the run can be repeated exactly.
 
 mod build;
+mod compose;
 mod gen;
 mod laws;
 
