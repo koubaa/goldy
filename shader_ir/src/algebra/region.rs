@@ -474,17 +474,23 @@ impl Check<'_> {
         for (axis, (a, &extent)) in index.iter().zip(&target.shape).enumerate() {
             let mut bounds = self.affine(a)?;
             for (d, lo, hi) in &self.facts {
-                let (plus, minus) = (a.clone() - d.clone(), a.clone() + d.clone());
-                let (lo, hi) = if plus.terms().is_empty() {
-                    let c = plus.constant_term();
-                    (lo.saturating_add(c), hi.saturating_add(c))
-                } else if minus.terms().is_empty() {
-                    let c = minus.constant_term();
-                    (c.saturating_sub(*hi), c.saturating_sub(*lo))
-                } else {
+                // `a = m·d + c` lies in `m·[lo, hi] + c`.
+                let (sym, cd) = d.terms()[0];
+                let ca = a.terms().iter().find(|(s, _)| *s == sym).map_or(0, |&(_, c)| c);
+                if ca == 0 || ca % cd != 0 {
                     continue;
-                };
-                bounds = (bounds.0.max(lo), bounds.1.min(hi));
+                }
+                let m = ca / cd;
+                let rest = a.clone() - d.clone() * m;
+                if !rest.terms().is_empty() {
+                    continue;
+                }
+                let c = rest.constant_term();
+                let (x, y) = (
+                    lo.saturating_mul(m).saturating_add(c),
+                    hi.saturating_mul(m).saturating_add(c),
+                );
+                bounds = (bounds.0.max(x.min(y)), bounds.1.min(x.max(y)));
             }
             if bounds.0 < 0 || bounds.1 >= i64::from(extent) {
                 return Err(RegionError::OutOfBounds {

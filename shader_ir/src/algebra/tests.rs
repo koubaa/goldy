@@ -384,17 +384,17 @@ fn validation_rejects_ill_formed_regions() {
 
 #[test]
 fn substitution_keeps_guarded_reads_valid() {
-    // `c` concatenates `a` and `b`; substituting it at constant and strided rows leaves
+    // `c` concatenates even elements of `a` and `b`; substituting it at constant and strided rows leaves
     // guards like `0 < 2` and `i * 2 + 1 < 2`, whose untaken branches read out of range.
     let mut r = Region::new();
     let i = r.index("i");
-    let a = r.input("a", &[2], Storage::packed(ParcelId(0), &[2]));
+    let a = r.input("a", &[3], Storage::packed(ParcelId(0), &[3]));
     let b = r.input("b", &[3], Storage::packed(ParcelId(1), &[3]));
     let c = r.temporary(
         "c",
         &[5],
         &[i],
-        Term::select(i, CmpOp::Lt, 2i64, Term::read(a, [i]), Term::read(b, [i - 2])),
+        Term::select(i, CmpOp::Lt, 2i64, Term::read(a, [i * 2]), Term::read(b, [i - 2])),
     );
     r.output(
         "y",
@@ -405,14 +405,14 @@ fn substitution_keeps_guarded_reads_valid() {
     );
     r.validate().unwrap();
     let env = Environment::new()
-        .with_parcel(ParcelId(0), data(1, 2))
+        .with_parcel(ParcelId(0), data(1, 3))
         .with_parcel(ParcelId(1), data(2, 3))
         .with_parcel(ParcelId(2), vec![0.0; 2]);
 
     let fused = rewritten(&r, |f| assert_eq!(f.substitute(c), Ok(3)));
     assert_exact(&r, &fused, &env);
 
-    // A window `c[i + j]` leaves `i + j < 2`, a guard of two indices.
+    // A window `c[i + j]` leaves `i + j < 2 ? a[2*i + 2*j]`, a guard of two indices.
     let mut window = r.clone();
     let j = window.index("j");
     window.output(
