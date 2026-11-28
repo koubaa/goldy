@@ -46,7 +46,10 @@ pub(super) enum TermSpec {
     Lit(f32),
     Scalar(u8),
     Index(AffineSpec),
-    Read { value: u8, axes: Vec<Axis> },
+    Read {
+        value: u8,
+        axes: Vec<Axis>,
+    },
     Unary(UnaryOp, Box<TermSpec>),
     Binary(BinaryOp, Box<TermSpec>, Box<TermSpec>),
     Select {
@@ -117,7 +120,7 @@ pub(super) struct RegionSpec {
 /// infinities, NaN, subnormals and the extremes of the range.
 pub(super) fn float() -> impl Strategy<Value = f32> {
     prop_oneof![
-        6 => (-2.0f32..2.0),
+        6 => -2.0f32..2.0,
         2 => (-4i8..=4).prop_map(f32::from),
         1 => Just(0.0f32),
         1 => Just(-0.0f32),
@@ -144,11 +147,7 @@ fn axis() -> impl Strategy<Value = Axis> {
 }
 
 fn affine() -> impl Strategy<Value = AffineSpec> {
-    (
-        prop::collection::vec((any::<u8>(), -2i8..=2), 0..3),
-        -6i8..=6,
-        -1i8..=1,
-    )
+    (prop::collection::vec((any::<u8>(), -2i8..=2), 0..3), -6i8..=6, -1i8..=1)
         .prop_map(|(terms, constant, param)| AffineSpec { terms, constant, param })
 }
 
@@ -225,8 +224,11 @@ fn input() -> impl Strategy<Value = InputSpec> {
         1 => Just(Layout::Padded),
         1 => Just(Layout::Broadcast),
     ];
-    (shape(), layout, prop::option::weighted(0.25, any::<u8>()))
-        .prop_map(|(shape, layout, shares)| InputSpec { shape, layout, shares })
+    (shape(), layout, prop::option::weighted(0.25, any::<u8>())).prop_map(|(shape, layout, shares)| InputSpec {
+        shape,
+        layout,
+        shares,
+    })
 }
 
 fn value() -> impl Strategy<Value = ValueSpec> {
@@ -236,8 +238,12 @@ fn value() -> impl Strategy<Value = ValueSpec> {
         1 => any::<u8>().prop_map(Store::OverInput),
         1 => Just(Store::AtParam),
     ];
-    (shape(), prop::collection::vec(any::<u8>(), 2), store, term())
-        .prop_map(|(shape, domain, store, body)| ValueSpec { shape, domain, store, body })
+    (shape(), prop::collection::vec(any::<u8>(), 2), store, term()).prop_map(|(shape, domain, store, body)| ValueSpec {
+        shape,
+        domain,
+        store,
+        body,
+    })
 }
 
 pub(super) fn region() -> impl Strategy<Value = RegionSpec> {
@@ -247,5 +253,10 @@ pub(super) fn region() -> impl Strategy<Value = RegionSpec> {
         prop::collection::vec(float(), 0..3),
         1u8..4,
     )
-        .prop_map(|(inputs, values, scalars, rows)| RegionSpec { inputs, values, scalars, rows })
+        .prop_map(|(inputs, values, scalars, rows)| RegionSpec {
+            inputs,
+            values,
+            scalars,
+            rows,
+        })
 }

@@ -9,7 +9,9 @@
 //! `GOLDY_FUSION_PROPTEST_SEED` the seed (a number, or `random`). A failure prints the
 //! seed and the shrunk input, so the run can be repeated exactly.
 
+mod build;
 mod gen;
+mod laws;
 
 use proptest::strategy::Strategy;
 use proptest::test_runner::{Config, RngAlgorithm, TestCaseError, TestError, TestRng, TestRunner};
@@ -28,7 +30,11 @@ pub(super) fn cases() -> u32 {
 }
 
 fn seed() -> u64 {
-    match std::env::var("GOLDY_FUSION_PROPTEST_SEED").ok().as_deref().map(str::trim) {
+    match std::env::var("GOLDY_FUSION_PROPTEST_SEED")
+        .ok()
+        .as_deref()
+        .map(str::trim)
+    {
         None | Some("") => DEFAULT_SEED,
         Some("random") => {
             use std::hash::{BuildHasher, Hasher};
@@ -49,8 +55,9 @@ fn seed() -> u64 {
 
 /// FNV-1a, so each property draws its own stream from one seed.
 fn stream(name: &str) -> u64 {
-    name.bytes()
-        .fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
+    name.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+    })
 }
 
 /// Runs `test` on `cases()` values of `strategy`, shrinking any failure, and panics
