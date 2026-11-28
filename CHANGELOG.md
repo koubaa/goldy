@@ -342,6 +342,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   from that zero is stored, as the unfused kernels compute it. A read through such an
   index outside every reduction declines the region.
 
+- **A BF16 matrix-vector product holds only what its caller binds** — the GEMV bound
+  the `TensorKernels`' unit index vector as the index it does not read, so dropping the
+  `TensorKernels` before replaying the scheme made the next submit return
+  `GoldyError::StaleResource`. It binds the weight in that slot instead.
+
 - **BF16 products read views at any offset** — `matmul_bf16_into` passed the weight's
   offset in `u32` words where the kernel counts BF16 elements, so a weight view past
   element 0 read the wrong rows. It also bound `x` and `out` from element 0, and the
