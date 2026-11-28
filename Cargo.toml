@@ -312,6 +312,10 @@ name = "fusion_chains"
 harness = false
 
 [[test]]
+name = "semantic_chains"
+harness = false
+
+[[test]]
 name = "cross_submit_gpu"
 harness = false
 

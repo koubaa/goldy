@@ -74,6 +74,12 @@ Goldy marks the roundings a fused kernel must keep (`NoContraction`, `precise`,
 `__fadd_rn`), but WGSL has no such marking and wgpu builds Metal libraries with fast
 math. `Relaxed` fuses on every device.
 
+Byte equivalence stops at the sign of a zero result. Kernels do not declare SPIR-V's
+`SignedZeroInfNanPreserve`, so a Vulkan compiler may fold `0.0 + x` into `x`, and a
+fused loop whose trip count is a constant exposes that fold where a recorded kernel
+reading its length at run time does not: on lavapipe, the mean of a one-element
+`-0.0` row is `0.0` recorded and `-0.0` fused.
+
 ## Signature mapping
 
 Rust GPU-dialect types use the same names as `shaders/goldy_exp/access.slang`
