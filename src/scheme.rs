@@ -10206,10 +10206,18 @@ mod fusion_plan_tests {
         assert_eq!(scheme.executed_node_count(), 3, "recording drops the plan at once");
         assert_eq!(scheme.replay_stats().fusion_fallbacks, 1);
 
+        let started = device.inner.fusion_compiles.lock().started();
         frame(&mut scheme);
         assert_eq!(scheme.executed_node_count(), 3, "settling");
         frame(&mut scheme);
-        assert_eq!(scheme.executed_node_count(), 2, "cache hit promotes without waiting");
+        assert_eq!(scheme.executed_node_count(), 3, "a cache hit plans like a miss");
+        frame(&mut scheme);
+        assert_eq!(scheme.executed_node_count(), 2, "and promotes on the next submit");
+        assert_eq!(
+            device.inner.fusion_compiles.lock().started(),
+            started,
+            "the cached chain does not compile again"
+        );
         let stats = scheme.replay_stats();
         assert_eq!(stats.fusion_promotions, 2);
         assert_eq!(stats.records, 4);

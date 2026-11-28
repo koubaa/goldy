@@ -226,7 +226,7 @@ pub mod test_support {
     /// How many fused kernels this runtime has started compiling. A cache hit
     /// does not increment it.
     pub fn fusion_compiles_started(runtime: &Runtime) -> u64 {
-        runtime.inner.fusion_compiles.lock().unwrap().started()
+        runtime.inner.fusion_compiles.lock().started()
     }
 
     pub fn mock_runtime() -> Arc<Runtime> {
@@ -654,7 +654,8 @@ pub mod test_support {
         }
     }
 
-    /// Block until every in-flight fused compile owned by `scheme` has finished.
+    /// Block until every region `scheme` planned has compiled, whether `scheme` or a
+    /// sibling scheme on the same runtime started the compile.
     ///
     /// The planner compiles fused pipelines on worker threads and promotes the plan on a
     /// later submit; tests that assert a promotion happened by frame N need the compiles

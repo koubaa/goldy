@@ -630,7 +630,7 @@ pub(crate) struct DeviceInner {
     /// Partition policy for this runtime. See [`resolve_compute_partition_split`].
     compute_partition_split: ComputePartitionSplit,
     /// Fused-kernel compiles, shared by every scheme on this device.
-    pub(crate) fusion_compiles: std::sync::Arc<Mutex<crate::fusion_plan::Compiles>>,
+    pub(crate) fusion_compiles: std::sync::Arc<crate::fusion_plan::CompileCache>,
 }
 
 impl Clone for Runtime {

@@ -54,7 +54,7 @@ use goldy_shader_ir::algebra::{ContractionPrecision, FpContraction, Target};
 use goldy_shader_ir::{FusedDefinition, FusionRejection, KernelDef, KernelId};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 /// Whether records of `def` carry a kernel site: a retained definition, no tensor formals.
 pub(crate) fn fusable_kernel(def: &KernelDef) -> bool {
@@ -464,8 +464,37 @@ pub(crate) struct Compiles {
     started: u64,
 }
 
-pub(crate) fn new_compile_cache() -> Arc<Mutex<Compiles>> {
-    Arc::new(Mutex::new(Compiles::default()))
+/// [`Compiles`] behind its lock, with a signal for each compile that lands.
+#[derive(Default)]
+pub(crate) struct CompileCache {
+    compiles: Mutex<Compiles>,
+    landed: Condvar,
+}
+
+impl CompileCache {
+    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, Compiles> {
+        self.compiles.lock().unwrap()
+    }
+
+    /// Record `outcome` for `id` and wake every scheme waiting on a compile.
+    fn land(&self, id: KernelId, outcome: Compiled) {
+        let mut compiles = self.lock();
+        compiles.running.remove(&id);
+        compiles.done.insert(id, outcome);
+        self.landed.notify_all();
+    }
+
+    /// Block until no id in `ids` is compiling, whichever scheme started it.
+    fn wait_for(&self, ids: impl Iterator<Item = KernelId> + Clone) {
+        let mut compiles = self.lock();
+        while ids.clone().any(|id| compiles.running.contains(&id)) {
+            compiles = self.landed.wait(compiles).unwrap();
+        }
+    }
+}
+
+pub(crate) fn new_compile_cache() -> Arc<CompileCache> {
+    Arc::new(CompileCache::default())
 }
 
 impl Compiles {
@@ -479,7 +508,7 @@ pub(crate) struct FusionPlanner {
     phase: Phase,
     regions: Vec<Region>,
     rejected: Vec<Rejection>,
-    compiles: Arc<Mutex<Compiles>>,
+    compiles: Arc<CompileCache>,
     workers: Vec<std::thread::JoinHandle<()>>,
     /// Injected compile failures. They stay on this planner so a test fault
     /// does not overwrite a program another scheme already compiled.
@@ -499,12 +528,12 @@ impl Drop for FusionPlanner {
     /// A compile outliving its scheme can still be inside Slang when the process exits,
     /// racing the library's static destructors.
     fn drop(&mut self) {
-        self.wait_for_compiles();
+        self.join_workers();
     }
 }
 
 impl FusionPlanner {
-    pub(crate) fn new(compiles: Arc<Mutex<Compiles>>, resource_limit: usize) -> Self {
+    pub(crate) fn new(compiles: Arc<CompileCache>, resource_limit: usize) -> Self {
         Self {
             phase: Phase::Settling,
             regions: Vec::new(),
@@ -619,14 +648,26 @@ impl FusionPlanner {
         self.phase == Phase::Compiling
     }
 
-    /// Join every in-flight fused compile.
+    /// Block until every planned region has compiled, here or in a sibling scheme on
+    /// the same runtime.
     pub(crate) fn wait_for_compiles(&mut self) {
+        self.join_workers();
+        self.compiles.wait_for(self.regions.iter().map(|r| r.id));
+    }
+
+    fn join_workers(&mut self) {
         for worker in self.workers.drain(..) {
             let _ = worker.join();
         }
     }
 
     /// Advance planning at the top of a submit. Returns a plan for the scheme to promote.
+    ///
+    /// The submit that plans never promotes, even when every region is already in the
+    /// runtime's cache: the plan promotes on the first later submit at which all its
+    /// regions have compiled, whichever scheme compiled them. A warm cache saves the
+    /// compile, not a frame, so when a scheme promotes does not depend on what its
+    /// siblings compiled first.
     ///
     /// `temporaries` lists every recorded binding of a scheme-local temporary.
     pub(crate) fn step(
@@ -646,15 +687,14 @@ impl FusionPlanner {
                 return None;
             }
             self.phase = Phase::Compiling;
-            if self.request_compiles(device) {
-                return None;
-            }
+            self.request_compiles(device);
+            return None;
         }
         if self.phase != Phase::Compiling {
             return None;
         }
         let outcomes: Vec<Compiled> = {
-            let compiles = self.compiles.lock().unwrap();
+            let compiles = self.compiles.lock();
             let mut outcomes = Vec::with_capacity(self.regions.len());
             for region in &self.regions {
                 let outcome = self
@@ -1003,9 +1043,9 @@ impl FusionPlanner {
 
     /// Starts a compile for each region without a cached outcome; returns whether it
     /// started any. The submit that starts one runs unfused however fast it finishes.
-    fn request_compiles(&mut self, device: &Runtime) -> bool {
+    /// Start a compile for every region neither cached nor compiling on this runtime.
+    fn request_compiles(&mut self, device: &Runtime) {
         let fault = crate::validation_env::fusion_compile_fault();
-        let mut started = false;
         for region in &self.regions {
             if fault {
                 self.faulted
@@ -1013,13 +1053,12 @@ impl FusionPlanner {
                 continue;
             }
             {
-                let mut compiles = self.compiles.lock().unwrap();
+                let mut compiles = self.compiles.lock();
                 if compiles.done.contains_key(&region.id) || !compiles.running.insert(region.id) {
                     continue;
                 }
                 compiles.started += 1;
             }
-            started = true;
             let (forwarded, elided) = region.program.locality();
             tracing::debug!(
                 kernel = %region.program.name(),
@@ -1044,20 +1083,13 @@ impl FusionPlanner {
                         .map(Arc::new)
                         .map_err(|e| format!("{e:#}"))
                 };
-                let mut compiles = compiles.lock().unwrap();
-                compiles.running.remove(&id);
-                compiles.done.insert(id, outcome);
+                compiles.land(id, outcome);
             });
             match spawned {
                 Ok(worker) => self.workers.push(worker),
-                Err(err) => {
-                    let mut compiles = self.compiles.lock().unwrap();
-                    compiles.running.remove(&id);
-                    compiles.done.insert(id, Err(format!("spawn fusion worker: {err}")));
-                }
+                Err(err) => self.compiles.land(id, Err(format!("spawn fusion worker: {err}"))),
             }
         }
-        started
     }
 
     pub(crate) fn report(&self, ir: &GraphIR, node_id: impl Fn(usize) -> NodeId) -> FusionReport {
