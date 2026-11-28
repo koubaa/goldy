@@ -661,6 +661,8 @@ pub(crate) struct MetalSubmissionContext {
     pub device: super::DeviceHandle,
     pub timeline_event: SharedEvent,
     pub timeline_waiter: TimelineWaiter,
+    /// Cumulative non-overlapping hardware GPU execution timing on this context.
+    pub gpu_timing: Arc<crate::context::GpuTimingAccumulator>,
     /// How long, in nanoseconds, the last host wait for a command buffer took.
     pub host_wait_estimate_ns: Arc<std::sync::atomic::AtomicU64>,
     pub signal_queue: std::sync::Arc<crate::signal::SignalQueue>,
@@ -694,11 +696,77 @@ pub(crate) struct MetalSubmissionContext {
     pub residency: super::residency::ContextResidencySlot,
 }
 
+/// Pre-resolved command tape for fast pure-compute retained replay on Metal.
+///
+/// Pre-resolves `ComputePipelineState` handles, `MTLBuffer` handles, `PushLayout` blocks
+/// (with persistent frame-table row offset baked when available), coalesces redundant
+/// pipeline switches within a compute encoder, and flattens wave `ResourceBarrier` lists
+/// into a single contiguous Objective-C `MTLResource` pointer array (`barrier_resources`)
+/// so steady-state replay performs zero `HashMap` lookups and zero heap allocations.
+pub(crate) struct MetalCompiledComputeTape {
+    pub residency_snapshot: std::sync::Weak<super::residency::ResidencyLists>,
+    pub row_baked: bool,
+    pub pipelines: Box<[mtl::ComputePipelineState]>,
+    pub buffers: Box<[MTLBuffer]>,
+    pub _textures: Box<[MTLTexture]>,
+    pub barrier_resources: Box<[usize]>,
+    pub ops: Box<[MetalTapeOp]>,
+}
+
+pub(crate) enum MetalTapeOp {
+    SetPipeline {
+        pipeline_idx: u32,
+    },
+    Dispatch {
+        layout: super::super::shared::PushLayout,
+        has_layout: bool,
+        threadgroups: mtl::MTLSize,
+        threads_per_group: mtl::MTLSize,
+    },
+    DispatchIndirect {
+        layout: super::super::shared::PushLayout,
+        has_layout: bool,
+        buffer_idx: u32,
+        offset: u64,
+        threads_per_group: mtl::MTLSize,
+    },
+    ResourceBarrier {
+        start: u32,
+        count: u32,
+    },
+    ClearBuffer {
+        reopen_blit: bool,
+        buffer_idx: u32,
+        offset: u64,
+        size: u64,
+    },
+    CopyBuffer {
+        reopen_blit: bool,
+        src_idx: u32,
+        src_offset: u64,
+        dst_idx: u32,
+        dst_offset: u64,
+        size: u64,
+    },
+}
+
 /// Retained graph IR plus bindless slots baked at record time.
 pub(crate) struct MetalRetainedGraph {
     pub commands: std::sync::Arc<[super::super::GraphCommand]>,
+    /// Flat compute slice when the graph contains zero render passes and zero
+    /// staging-belt/texture uploads, enabling fast lock-light replay.
+    pub pure_compute: Option<std::sync::Arc<[crate::backend::GpuCommand]>>,
+    /// Pre-resolved flat tape for `pure_compute`, refreshed if `ResidencyLists` changes.
+    pub compiled_tape: Option<std::sync::Arc<MetalCompiledComputeTape>>,
+    /// Cached `FrameTableStaging` payload when `persistent_row` is `None`.
+    pub staging_data: Option<std::sync::Arc<[u32]>>,
+    /// Dedicated persistent row (`8..520`) in the UMA shared frame table, if allocated.
+    pub persistent_row: Option<u32>,
     /// Each slot `commands` binds, once.
     pub used_slots: std::sync::Arc<[MetalSlotKey]>,
+    /// Latest device timeline value submitted by this retained graph; flushed into
+    /// `DescriptorRegistry::slot_last_seen` when the retained graph is evicted or replaced.
+    pub last_submitted_seq: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// Bindless slot identity for retained-graph pin tracking and last-use stamping.
@@ -772,6 +840,8 @@ pub(crate) struct LogicalDevice {
     pub accel_encoder: Option<ArgumentEncoder>,
     /// Frame-table selector + device table (arg slots 0–1) and N-frame ring guard.
     pub frame_table: Mutex<super::frame_table::MetalFrameTable>,
+    /// Lock-free last-submission tokens for persistent frame-table rows (`8..520`).
+    pub persistent_row_tokens: Arc<[AtomicU64]>,
     /// Registry tracking resource indices in the argument buffer
     pub descriptors: Arc<Mutex<DescriptorRegistry>>,
     /// Runtime-global submission sequence (contexts signal their own shared events).

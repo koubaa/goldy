@@ -236,6 +236,9 @@ pub struct ShaderBytecodeDiskCache {
     version_ok_on_disk: bool,
 }
 
+static DISK_WRITE_LOCK: Mutex<()> = Mutex::new(());
+static DISK_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl ShaderBytecodeDiskCache {
     #[must_use]
     pub fn new_at_path(path: PathBuf) -> Self {
@@ -330,10 +333,18 @@ impl ShaderBytecodeDiskCache {
             return;
         }
 
-        let Some(path) = &self.disk_path else {
+        let Some(path) = self.disk_path.clone() else {
             tracing::trace!("shader cache dirty but no dirs::cache_dir() — skipping write");
             return;
         };
+
+        let _guard = DISK_WRITE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let mut existing = Self::new_at_path(path.clone());
+        if existing.version_ok_on_disk {
+            for (k, v) in std::mem::take(&mut existing.map) {
+                self.map.entry(k).or_insert(v);
+            }
+        }
 
         let mut uncompressed = Vec::new();
         let _ = uncompressed.write_all(GOLDY_SHADER_CACHE_MAGIC.as_slice());
@@ -345,7 +356,30 @@ impl ShaderBytecodeDiskCache {
                     if let Some(parent) = path.parent() {
                         let _ = std::fs::create_dir_all(parent);
                     }
-                    if std::fs::write(path, &z).is_ok() {
+                    let seq = DISK_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let tmp_name = format!(
+                        "{}.tmp.{}.{}",
+                        path.file_name().and_then(|s| s.to_str()).unwrap_or("shader_cache"),
+                        std::process::id(),
+                        seq
+                    );
+                    let tmp_path = path.with_file_name(tmp_name);
+                    let wrote = if std::fs::write(&tmp_path, &z).is_ok() {
+                        if std::fs::rename(&tmp_path, &path).is_ok() {
+                            true
+                        } else {
+                            let _ = std::fs::remove_file(&path);
+                            if std::fs::rename(&tmp_path, &path).is_ok() {
+                                true
+                            } else {
+                                let _ = std::fs::remove_file(&tmp_path);
+                                std::fs::write(&path, &z).is_ok()
+                            }
+                        }
+                    } else {
+                        std::fs::write(&path, &z).is_ok()
+                    };
+                    if wrote {
                         self.dirty = false;
                         self.version_ok_on_disk = true;
                     }

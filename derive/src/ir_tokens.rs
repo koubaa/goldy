@@ -213,6 +213,20 @@ fn stmt(s: &Stmt) -> TokenStream {
                 ::goldy::kernel::ir::Stmt::WorkgroupReduce { op: #op, n: #n, val: #val, scratch: #scratch, dest: #dest }
             }
         }
+        Stmt::LaneGroupSum {
+            group,
+            n,
+            val,
+            scratch,
+            dest,
+        } => {
+            let val = expr(val);
+            let scratch = string(scratch);
+            let dest = expr(dest);
+            quote! {
+                ::goldy::kernel::ir::Stmt::LaneGroupSum { group: #group, n: #n, val: #val, scratch: #scratch, dest: #dest }
+            }
+        }
         Stmt::WorkgroupSoftmax {
             n,
             buf,

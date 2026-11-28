@@ -961,7 +961,7 @@ impl UseWalker<'_> {
                 }
             }
             Stmt::WorkgroupArray { name, .. } => self.bind(name, Value::Unknown),
-            Stmt::WorkgroupReduce { val, dest, .. } => {
+            Stmt::WorkgroupReduce { val, dest, .. } | Stmt::LaneGroupSum { val, dest, .. } => {
                 self.expr(val);
                 self.target(dest);
             }

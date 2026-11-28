@@ -225,6 +225,21 @@ pub enum Stmt {
         scratch: String,
         dest: Expr,
     },
+    /// Sum `val` within each contiguous `group`-lane slice (`lid / group`) of an `[n, 1, 1]`
+    /// workgroup and store the group sum into `dest` on lane `0` of each slice.
+    ///
+    /// `group` must be a power of two and `n` a non-zero multiple of `group`. All workgroup
+    /// threads must execute this statement (convergent). Under `_GOLDY_PRECISE_MATH`,
+    /// combines lane `l` with lane `l ^ s` for `s = group/2, …, 1` (matching
+    /// `ReduceOrder::Lanes`); otherwise uses `WaveActiveSum` when the device subgroup
+    /// equals `group`.
+    LaneGroupSum {
+        group: u32,
+        n: u32,
+        val: Expr,
+        scratch: String,
+        dest: Expr,
+    },
     /// In-place softmax over `buf[base .. base+count)`. Trailing barrier.
     ///
     /// Unused lanes contribute identity (`-1e30` for max, `0` for sum). `count`

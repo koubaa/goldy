@@ -1207,6 +1207,13 @@ pub(crate) trait GpuBackend:
         None
     }
 
+    /// Clone the per-context cumulative GPU execution timing accumulator.
+    #[doc(hidden)]
+    fn clone_context_gpu_timing(&self, ctx: ContextHandle) -> std::sync::Arc<crate::context::GpuTimingAccumulator> {
+        let _ = ctx;
+        std::sync::Arc::default()
+    }
+
     /// Clone the per-context reclamation scope for [`Context::boundary_crossed`].
     #[doc(hidden)]
     fn clone_context_reclamation_scope(&self, ctx: ContextHandle) -> std::sync::Arc<dyn ContextReclamationScope> {

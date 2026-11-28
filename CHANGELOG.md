@@ -353,6 +353,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   not fuse. Constant guards now decide their branch, and other guards narrow the reads
   they cover through the affine expression they compare.
 
+- **BF16 products read views at any offset** — `matmul_bf16_into` passed the weight's
+  offset in `u32` words where the kernel counts BF16 elements, so a weight view past
+  element 0 read the wrong rows. It also bound `x` and `out` from element 0, and the
+  indexed BF16 GEMV dropped the weight view's offset and the index view's offset. Every
+  operand's offset is now honoured. A weight may start in either half of a word. `x`
+  and `out` must be contiguous, and a strided one is refused instead of misread. A
+  BF16 operand bound through a buffer range or temporary counts its offset in BF16
+  elements. The block-scaled GEMV still reads every operand from element 0, so it now
+  refuses views that start later instead of misreading them. A stdlib matmul whose
+  launch words cannot be formed fails at record time instead of being skipped at
+  submit.
+
 - **Fusion promotes on the same frame whether the compile cache is warm or cold** —
   fused compiles are cached per runtime, and a scheme whose regions a sibling scheme had
   already compiled used to promote on the submit that planned them, a frame earlier than

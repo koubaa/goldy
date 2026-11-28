@@ -202,15 +202,15 @@ impl<'a> TensorRecorder<'a> {
             batch: count,
             x_stride,
         });
-        let a_backing = if dtype == MatMulDType::BF16 {
-            weight.packed_u32_words()?.backing()
-        } else {
-            weight.backing()
-        };
+        if dtype == MatMulDType::BF16 && !(unit_stride(x) && unit_stride(out)) {
+            return Err(GoldyError::Validation(
+                "matmul_indexed: a BF16 product reads a packed x and writes a packed out".into(),
+            ));
+        }
         let a_view = MatMulView::strided(weight.storage_offset(), k);
         self.scheme
             .matmul(label, desc)
-            .a(&a_backing, a_view)
+            .a(&weight.backing(), a_view)
             .b(&x.backing(), vector_matmul_view(x)?)
             .out(&out.backing(), vector_matmul_view(out)?)
             .extra(&ids.backing(), vector_matmul_view(ids)?)
@@ -258,8 +258,10 @@ impl<'a> TensorRecorder<'a> {
         out.dtype().require_f32("matmul_bf16")?;
         let rows = weight.shape().dim(0)?;
         let k = weight.shape().dim(1)?;
-        if !weight.is_contiguous() {
-            return Err(GoldyError::Validation("matmul_bf16: weight must be contiguous".into()));
+        if !weight.is_contiguous() || !x.is_contiguous() || !out.is_contiguous() {
+            return Err(GoldyError::Validation(
+                "matmul_bf16: weight, x and out must be contiguous".into(),
+            ));
         }
         if x.shape().rank() > 2 || out.shape().dims() != matmul_out_shape(weight.shape(), x.shape())?.dims() {
             return Err(GoldyError::Validation(
@@ -269,14 +271,20 @@ impl<'a> TensorRecorder<'a> {
         let n = if x.shape().rank() == 1 { 1 } else { x.shape().dim(1)? };
         let mut desc = MatMulDesc::gemm(rows, n, k);
         desc.dtype = MatMulDType::BF16;
-        let bits = weight.packed_u32_words()?;
-        self.scheme
+        let builder = self
+            .scheme
             .matmul(label, desc)
-            .a(&bits.backing(), MatMulView::offset(bits.storage_offset()))
-            .b(&x.backing(), MatMulView::packed())
-            .out(&out.backing(), MatMulView::packed())
-            .extra(self.kernels.unit_u32.buffer(), MatMulView::packed())
-            .record();
+            .a(&weight.backing(), MatMulView::offset(weight.storage_offset()))
+            .b(&x.backing(), MatMulView::offset(x.storage_offset()))
+            .out(&out.backing(), MatMulView::offset(out.storage_offset()));
+        // The GEMV binds an index vector it does not read without slabs.
+        if n == 1 {
+            builder
+                .extra(self.kernels.unit_u32.buffer(), MatMulView::packed())
+                .record();
+        } else {
+            builder.record();
+        }
         Ok(())
     }
 
@@ -297,6 +305,14 @@ impl<'a> TensorRecorder<'a> {
         if !codes.is_contiguous() || !scales.is_contiguous() {
             return Err(GoldyError::Validation(
                 "matmul_block: codes and scales must be contiguous".into(),
+            ));
+        }
+        let mut views = vec![codes, scales, x, out];
+        views.extend(weight.global);
+        views.extend(ids.map(|(ids, _)| ids));
+        if views.iter().any(|v| v.storage_offset() != 0) {
+            return Err(GoldyError::Validation(
+                "matmul_block: codes, scales, global, indices, x and out start at element 0 of their buffers".into(),
             ));
         }
         let rank = codes.shape().rank();
@@ -569,6 +585,10 @@ fn matrix_operand(v: TensorView<'_>, is_a: bool) -> Result<(u32, u32, MatMulView
         }
         _ => Err(GoldyError::Validation("tensor matmul: expected rank 1 or 2".into())),
     }
+}
+
+fn unit_stride(v: TensorView<'_>) -> bool {
+    v.layout().strides().first().copied().unwrap_or(1) == 1
 }
 
 fn vector_matmul_view(v: TensorView<'_>) -> Result<MatMulView, GoldyError> {

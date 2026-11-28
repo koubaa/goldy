@@ -110,6 +110,12 @@ pub(super) fn adapter_capabilities(
         caps.ray_tracing_pipelines = false;
         caps.mesh_shaders = facts.mesh_shaders();
         caps.amplification_shaders = facts.mesh_shaders();
+        // Apple-family GPUs execute compute workgroups in fixed 32-lane simdgroups.
+        // Expose `subgroup_width = Some(32)` whenever SIMD-scoped permute/reduction
+        // intrinsics (`simd_shuffle`, `simd_sum`) are supported by the GPU family.
+        if facts.apple_family && (device.supports_family(mtl::MTLGPUFamily::Apple6) || facts.mac2_family) {
+            caps.subgroup_width = Some(32);
+        }
     }
     caps
 }
@@ -201,6 +207,7 @@ pub(super) fn create(state: &mut MetalState, adapter_id: u32) -> Result<DeviceHa
         argument_encoder.as_ref(),
         memory.discrete,
     );
+    let persistent_row_tokens = frame_table.persistent_tokens();
 
     let handle = state.next_device_handle;
     state.next_device_handle += 1;
@@ -226,6 +233,7 @@ pub(super) fn create(state: &mut MetalState, adapter_id: u32) -> Result<DeviceHa
         sampler_encoder,
         accel_encoder,
         frame_table: Mutex::new(frame_table),
+        persistent_row_tokens,
         descriptors: Arc::new(Mutex::new(DescriptorRegistry::new())),
         timeline_next: Arc::new(AtomicU64::new(1)),
         timeline_scheduled_max: AtomicU64::new(0),

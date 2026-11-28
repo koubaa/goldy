@@ -3052,6 +3052,8 @@ impl Scheme {
         for kind in [
             MatMulFallback::Gemm,
             MatMulFallback::Gemv,
+            MatMulFallback::GemvPanel,
+            MatMulFallback::GemmRowPanel,
             MatMulFallback::GemvBf16,
             MatMulFallback::GemmBf16,
             MatMulFallback::GemvIndexed,

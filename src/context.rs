@@ -17,6 +17,94 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+/// Cumulative GPU execution timing observed for completed submissions on a [`Context`].
+///
+/// Backends with native command-buffer hardware timestamps (such as Metal)
+/// populate `busy_ns` as the interval union of `[gpu_start, gpu_end]` across
+/// completed command buffers on this context, avoiding double-counting when
+/// submissions overlap. Backends without lightweight per-submission timestamps
+/// leave both fields at `0`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ContextGpuTiming {
+    /// Cumulative non-overlapping GPU execution nanoseconds observed so far.
+    pub busy_ns: u64,
+    /// Number of completed command buffers folded into this snapshot.
+    pub completed_command_buffers: u64,
+}
+
+/// Maximum disjoint intervals retained for out-of-order completion callbacks before
+/// retiring the oldest interval into `settled_busy_ns`.
+#[cfg(any(all(target_os = "macos", feature = "metal"), test))]
+const GPU_TIMING_REORDER_WINDOW: usize = 64;
+
+#[cfg(any(all(target_os = "macos", feature = "metal"), test))]
+#[derive(Default)]
+struct GpuTimingState {
+    base_time_s: Option<f64>,
+    settled_busy_ns: u64,
+    /// Sorted, disjoint `[start_ns, end_ns)` intervals (`start < end`).
+    window: Vec<(u64, u64)>,
+    completed_cbs: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct GpuTimingAccumulator {
+    #[cfg(any(all(target_os = "macos", feature = "metal"), test))]
+    state: Mutex<GpuTimingState>,
+}
+
+impl GpuTimingAccumulator {
+    #[cfg(any(all(target_os = "macos", feature = "metal"), test))]
+    pub(crate) fn record_interval_secs(&self, start_s: f64, end_s: f64) {
+        let mut st = self.state.lock().unwrap();
+        st.completed_cbs = st.completed_cbs.saturating_add(1);
+        if !(start_s.is_finite() && end_s.is_finite() && start_s > 0.0 && end_s > start_s) {
+            return;
+        }
+        // Anchor one hour before the first observed timestamp so an earlier command
+        // buffer whose completion handler arrives slightly later still converts to a
+        // positive relative nanosecond offset well within f64's 53-bit integer range.
+        let base_s = *st.base_time_s.get_or_insert_with(|| (start_s - 3600.0).max(0.0));
+        let rel_start_ns = ((start_s - base_s).max(0.0) * 1e9).round() as u64;
+        let rel_end_ns = ((end_s - base_s).max(0.0) * 1e9).round() as u64;
+        if rel_end_ns <= rel_start_ns {
+            return;
+        }
+
+        let mut merged_start = rel_start_ns;
+        let mut merged_end = rel_end_ns;
+        let first = st.window.partition_point(|&(_, end)| end < merged_start);
+        let mut last = first;
+        while last < st.window.len() && st.window[last].0 <= merged_end {
+            merged_start = merged_start.min(st.window[last].0);
+            merged_end = merged_end.max(st.window[last].1);
+            last += 1;
+        }
+        st.window
+            .splice(first..last, std::iter::once((merged_start, merged_end)));
+        while st.window.len() > GPU_TIMING_REORDER_WINDOW {
+            let (old_start, old_end) = st.window.remove(0);
+            st.settled_busy_ns = st.settled_busy_ns.saturating_add(old_end - old_start);
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> ContextGpuTiming {
+        #[cfg(any(all(target_os = "macos", feature = "metal"), test))]
+        {
+            let st = self.state.lock().unwrap();
+            let window_ns: u64 = st.window.iter().map(|&(s, e)| e - s).sum();
+            ContextGpuTiming {
+                busy_ns: st.settled_busy_ns.saturating_add(window_ns),
+                completed_command_buffers: st.completed_cbs,
+            }
+        }
+        #[cfg(not(any(all(target_os = "macos", feature = "metal"), test)))]
+        {
+            ContextGpuTiming::default()
+        }
+    }
+}
+
 /// GPU submission/timeline context for a single device.
 ///
 /// Clone is cheap (`Arc` bump). Multiple contexts may be created per device; each
@@ -32,6 +120,7 @@ pub(crate) struct ContextInner {
     handle: ContextHandle,
     deletion_flush: Option<Arc<dyn crate::backend::ContextDeferredDeletionFlush>>,
     gpu_progress: Option<Arc<dyn crate::backend::ContextGpuProgress>>,
+    gpu_timing: Arc<GpuTimingAccumulator>,
     reclamation_scope: Option<Arc<dyn crate::backend::ContextReclamationScope>>,
     submit_session: Option<Arc<dyn crate::backend::ContextSubmitSession>>,
     high_water_timeline: AtomicU64,
@@ -93,11 +182,12 @@ impl Context {
             let reclamation_scope = backend.clone_context_reclamation_scope(handle);
             (deletion_flush, reclamation_scope)
         };
-        let (submit_session, gpu_progress) = {
+        let (submit_session, gpu_progress, gpu_timing) = {
             let backend = device.inner.backend.lock().unwrap();
             (
                 backend.clone_context_submit_session(handle, Arc::clone(&device.inner.backend)),
                 backend.clone_context_gpu_progress(handle),
+                backend.clone_context_gpu_timing(handle),
             )
         };
         Ok(Self {
@@ -106,6 +196,7 @@ impl Context {
                 handle,
                 deletion_flush: Some(deletion_flush),
                 gpu_progress,
+                gpu_timing,
                 reclamation_scope: Some(reclamation_scope),
                 submit_session: Some(submit_session),
                 high_water_timeline: AtomicU64::new(0),
@@ -119,6 +210,15 @@ impl Context {
     /// The runtime this context is bound to.
     pub fn runtime(&self) -> &Runtime {
         &self.inner.device
+    }
+
+    /// Snapshot cumulative non-overlapping GPU execution timing on this context.
+    ///
+    /// Subtract two snapshots taken around a steady-state loop (after draining or
+    /// settling in-flight work) to compute GPU busy time and GPU idle fraction
+    /// relative to wall-clock elapsed time.
+    pub fn gpu_timing(&self) -> ContextGpuTiming {
+        self.inner.gpu_timing.snapshot()
     }
 
     #[allow(dead_code)]
@@ -753,5 +853,38 @@ mod tests {
         let tv2 = scheme_advance_timeline(&ctx);
         assert!(tv2 > tv);
         assert_eq!(ctx.high_water_timeline(), tv2);
+    }
+
+    #[test]
+    fn gpu_timing_accumulator_unions_overlapping_intervals() {
+        let acc = super::GpuTimingAccumulator::default();
+        // [100.001, 100.003] -> 2.0 ms
+        acc.record_interval_secs(100.001, 100.003);
+        // [100.0025, 100.0045] overlaps by 0.5 ms -> adds 1.5 ms (total 3.5 ms)
+        acc.record_interval_secs(100.0025, 100.0045);
+        // [100.0030, 100.0040] nested inside [100.001, 100.0045] -> adds 0 ms
+        acc.record_interval_secs(100.0030, 100.0040);
+        // [100.0055, 100.0065] disjoint after 1 ms gap -> adds 1.0 ms (total 4.5 ms)
+        acc.record_interval_secs(100.0055, 100.0065);
+
+        let snap = acc.snapshot();
+        assert_eq!(snap.completed_command_buffers, 4);
+        assert_eq!(snap.busy_ns, 4_500_000);
+    }
+
+    #[test]
+    fn gpu_timing_accumulator_handles_out_of_order_completions() {
+        let acc = super::GpuTimingAccumulator::default();
+        // Later CB's handler runs first on a concurrent completion queue: [500.010, 500.012] -> 2.0 ms
+        acc.record_interval_secs(500.010, 500.012);
+        // Earlier CBs arrive out of order: [500.002, 500.005] -> 3.0 ms, [500.004, 500.007] -> +2.0 ms
+        acc.record_interval_secs(500.004, 500.007);
+        acc.record_interval_secs(500.002, 500.005);
+        // Bridge interval merging [500.002, 500.007] and [500.010, 500.012] across [500.006, 500.011] -> total [500.002, 500.012] = 10.0 ms
+        acc.record_interval_secs(500.006, 500.011);
+
+        let snap = acc.snapshot();
+        assert_eq!(snap.completed_command_buffers, 4);
+        assert_eq!(snap.busy_ns, 10_000_000);
     }
 }

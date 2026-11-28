@@ -624,7 +624,8 @@ pub(crate) struct DeviceInner {
     /// Frontend Slang session for compile-outside-mutex. Shared across device aliases.
     pub(crate) slang: Arc<OnceLock<Arc<SlangCompiler>>>,
     /// Lazily compiled stdlib MatMul kernels, indexed by [`crate::ops::matmul::MatMulFallback`].
-    pub(crate) stdlib_matmul: Mutex<[Option<Arc<crate::ops::matmul::StdlibMatMulPipelines>>; 6]>,
+    pub(crate) stdlib_matmul:
+        Mutex<[Option<Arc<crate::ops::matmul::StdlibMatMulPipelines>>; crate::ops::matmul::MatMulFallback::COUNT]>,
     /// The backend's [`Validation`], read once so hot paths need not lock the backend.
     pub(crate) validation: Validation,
     /// Partition policy for this runtime. See [`resolve_compute_partition_split`].
@@ -1460,6 +1461,9 @@ impl Drop for DeviceInner {
         // The placement heap is owned per-`Context` and dropped in `ContextInner::drop`,
         // which runs before this (contexts hold a `Runtime` clone, so they outlive nothing
         // but are dropped first by users tearing down renderers before devices).
+        if let Some(slang) = self.slang.get() {
+            slang.flush_disk_cache();
+        }
         if self.owns_backend_device {
             if let Ok(mut backend) = self.backend.lock() {
                 backend.destroy_device(self.handle);

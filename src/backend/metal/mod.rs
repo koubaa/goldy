@@ -53,14 +53,23 @@ pub(in crate::backend::metal) fn gpu_is_idle(state: &MetalState) -> bool {
 
 pub(in crate::backend::metal) fn drain_context_deletion_queue_up_to(
     ld: &types::LogicalDevice,
-    queue: &mut types::DeletionQueue,
+    sc: &mut types::MetalSubmissionContext,
     signaled: crate::timeline::TimelineValue,
 ) {
-    let registry = ld.descriptors.lock().unwrap();
-    queue.process_up_to_gated(signaled, |deletion| match deletion {
-        types::PendingDeletion::Buffer { retained_slots, .. } => registry.retained_pins_clear(retained_slots),
-        _ => true,
-    });
+    let pending_before = sc.deletion_queue.pending_len();
+    {
+        let registry = ld.descriptors.lock().unwrap();
+        sc.deletion_queue
+            .process_up_to_gated(signaled, |deletion| match deletion {
+                types::PendingDeletion::Buffer { retained_slots, .. } => registry.retained_pins_clear(retained_slots),
+                _ => true,
+            });
+    }
+    if sc.deletion_queue.pending_len() < pending_before {
+        for rg in sc.retained_graphs.values_mut() {
+            rg.compiled_tape = None;
+        }
+    }
 }
 
 /// Process device deletion queue and reclaim bindless slots whose last-use epochs have retired.
@@ -337,7 +346,7 @@ impl crate::backend::GpuBackendTimelineWait for MetalBackend {
             if let Some(sc_arc) = self.state.contexts.get(&ctx) {
                 let mut sc = sc_arc.lock().unwrap();
                 drain_completed_cbs(&mut sc);
-                drain_context_deletion_queue_up_to(ld, &mut sc.deletion_queue, value);
+                drain_context_deletion_queue_up_to(ld, &mut sc, value);
             }
             process_device_deletions_up_to(&self.state, device, value.min(retired));
         }
@@ -402,6 +411,9 @@ impl GpuBackend for MetalBackend {
         for ctx in ctxs {
             crate::backend::destroy_context_mut(self, ctx);
         }
+        if let Some(slang) = self.state.slang_compiler.as_ref() {
+            slang.flush_disk_cache();
+        }
         device::destroy(&mut self.state, device);
     }
 
@@ -442,6 +454,14 @@ impl GpuBackend for MetalBackend {
     ) -> Option<std::sync::Arc<dyn crate::backend::ContextGpuProgress>> {
         let sc = std::sync::Arc::clone(self.state.contexts.get(&ctx)?);
         Some(std::sync::Arc::new(MetalContextGpuProgress { sc }))
+    }
+
+    fn clone_context_gpu_timing(&self, ctx: ContextHandle) -> std::sync::Arc<crate::context::GpuTimingAccumulator> {
+        self.state
+            .contexts
+            .get(&ctx)
+            .map(|sc| std::sync::Arc::clone(&sc.lock().unwrap().gpu_timing))
+            .unwrap_or_default()
     }
 
     fn clone_context_reclamation_scope(
@@ -1151,8 +1171,11 @@ struct MetalCommandBufferBlockingWait {
 impl MetalCommandBufferBlockingWait {
     /// Shortest predicted wait worth polling for.
     const MIN_PREDICTED: std::time::Duration = std::time::Duration::from_micros(200);
-    /// How far ahead of the predicted completion polling starts.
+    /// Minimum lead ahead of the predicted completion when polling starts.
     const POLL_LEAD: std::time::Duration = std::time::Duration::from_micros(200);
+    /// Cap on pre-completion and post-completion event polling so multi-millisecond
+    /// submissions sleep on the condvar instead of burning thread CPU time in `wfe`.
+    const MAX_POLL_WINDOW: std::time::Duration = std::time::Duration::from_micros(500);
 
     /// Block, then poll, toward the predicted completion; `false` if not observed.
     fn poll_predicted(&self, start: std::time::Instant, predicted: std::time::Duration) -> bool {
@@ -1160,8 +1183,10 @@ impl MetalCommandBufferBlockingWait {
         if predicted < Self::MIN_PREDICTED {
             return false;
         }
-        let poll_from = predicted.mul_f32(0.9).saturating_sub(Self::POLL_LEAD);
-        let poll_until = predicted + (predicted / 4).max(Self::POLL_LEAD);
+        let lead = (predicted / 10).clamp(Self::POLL_LEAD, Self::MAX_POLL_WINDOW);
+        let grace = (predicted / 4).clamp(Self::POLL_LEAD, Self::MAX_POLL_WINDOW);
+        let poll_from = predicted.saturating_sub(lead);
+        let poll_until = predicted + grace;
         if !poll_from.is_zero() && self.waiter.wait_until(self.value, poll_from) {
             return true;
         }
@@ -1288,7 +1313,7 @@ impl crate::backend::ContextDeferredDeletionFlush for MetalContextDeferredDeleti
             .load(std::sync::atomic::Ordering::Relaxed)
             .max(ctx_signaled);
         if let Ok(mut sc) = self.sc.lock() {
-            drain_context_deletion_queue_up_to(&self.ld, &mut sc.deletion_queue, ctx_signaled);
+            drain_context_deletion_queue_up_to(&self.ld, &mut sc, ctx_signaled);
         }
         // Physical frees only — full slot reclaim needs a device-wide context snapshot.
         self.ld.process_deletion_queue_up_to(device_retired, None);
