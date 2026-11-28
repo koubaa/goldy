@@ -3,6 +3,11 @@
 //! tensors and compares every tensor after every frame: byte for byte as recorded, and
 //! within the rounding bound of a host model under relaxed arithmetic.
 //!
+//! Translation validation: as recorded, the last fused frame must also be what the
+//! interpreter computes from the promoted regions' models
+//! (`test_support::semantic_region_models`), bit for bit where the device computes
+//! their terms exactly as written.
+//!
 //! `GOLDY_FUSION_PROPTEST_CASES` sets the cases per trial and
 //! `GOLDY_FUSION_PROPTEST_SEED` the seed (`random` for a fresh one); a failure prints
 //! both, with the shrunk chain.
@@ -13,10 +18,12 @@ mod fusion_proptest;
 mod submission;
 
 use fusion_proptest::{cases, check, fail};
+use goldy::test_support::SemanticRegionModel;
 use goldy::{
-    ArithmeticPolicy, FusionRegionStatus, FusionTier, Instance, RequestAdapterOptions, Runtime, RuntimeDescriptor,
-    Scheme, Tensor, TensorKernels, TensorRecorder, TensorShape,
+    ArithmeticPolicy, FpContraction, FusionRegionStatus, FusionTier, Instance, RequestAdapterOptions, Runtime,
+    RuntimeDescriptor, Scheme, Tensor, TensorKernels, TensorRecorder, TensorShape,
 };
+use goldy_shader_ir::algebra::{BinaryOp, Environment, EvalError, ParcelId, ReduceOp, ScalarParam, Term, UnaryOp};
 use proptest::prelude::*;
 use proptest::test_runner::TestCaseError;
 use std::cell::Cell;
@@ -446,18 +453,104 @@ fn model(steps: &[Resolved], weight: &[f32], cols: usize, values: &mut [Vec<Boun
     }
 }
 
+/// Whether the device computes `term` as the interpreter does, bit for bit: no
+/// function it approximates, and, unless it never contracts, no division and no
+/// product an add or a sum reads. `summed` says whether an add reads `term`.
+fn interpretable(term: &Term, never: bool, summed: bool) -> bool {
+    match term {
+        Term::Lit(_) | Term::Scalar(_) | Term::IndexValue(_) | Term::Read { .. } => true,
+        Term::Unary { op, arg } => match op {
+            UnaryOp::Neg => interpretable(arg, never, summed),
+            UnaryOp::Abs | UnaryOp::Round => interpretable(arg, never, false),
+            UnaryOp::Recip => never && interpretable(arg, never, false),
+            _ => false,
+        },
+        Term::Binary { op, lhs, rhs } => {
+            let sum = matches!(op, BinaryOp::Add | BinaryOp::Sub);
+            let fits = match op {
+                BinaryOp::Div => never,
+                BinaryOp::Mul => never || !summed,
+                _ => true,
+            };
+            fits && interpretable(lhs, never, sum) && interpretable(rhs, never, sum)
+        }
+        Term::Select { then, otherwise, .. } => {
+            interpretable(then, never, summed) && interpretable(otherwise, never, summed)
+        }
+        Term::Reduce { op, body, .. } => interpretable(body, never, *op == ReduceOp::Sum),
+    }
+}
+
+fn scalars_in(term: &Term, out: &mut Vec<ScalarParam>) {
+    match term {
+        Term::Scalar(p) => out.push(*p),
+        Term::Unary { arg, .. } => scalars_in(arg, out),
+        Term::Binary { lhs, rhs, .. } => {
+            scalars_in(lhs, out);
+            scalars_in(rhs, out);
+        }
+        Term::Select { then, otherwise, .. } => {
+            scalars_in(then, out);
+            scalars_in(otherwise, out);
+        }
+        Term::Reduce { body, .. } => scalars_in(body, out),
+        _ => {}
+    }
+}
+
+/// The frame the regions in `models` run, through the interpreter: `state` holds every
+/// tensor before it, in the order the models' parcels name them. `None` when a region
+/// is not interpretable bit for bit or binds what `state` does not hold.
+fn interpret(
+    models: &[SemanticRegionModel],
+    never: bool,
+    mut state: Vec<Vec<f32>>,
+) -> Result<Option<Vec<Vec<f32>>>, TestCaseError> {
+    for model in models {
+        let mut env = Environment::new();
+        let mut scalars = Vec::new();
+        for (_, value) in model.region.values() {
+            if let Some(def) = &value.definition {
+                if !interpretable(&def.body, never, false) {
+                    return Ok(None);
+                }
+                scalars_in(&def.body, &mut scalars);
+            }
+        }
+        for p in scalars {
+            env = env.with_scalar(p, model.scalars[p.index()]);
+        }
+        for (i, &parcel) in model.parcels.iter().enumerate() {
+            let Some(t) = parcel else { return Ok(None) };
+            env = env.with_parcel(ParcelId(i as u32), state[t].clone());
+        }
+        match model.region.evaluate(&mut env) {
+            Ok(()) => {}
+            Err(EvalError::MissingIndexParam { .. }) => return Ok(None),
+            Err(e) => return Err(fail(format!("{:?}: {e}", model.labels))),
+        }
+        for (i, &parcel) in model.parcels.iter().enumerate() {
+            state[parcel.expect("checked above")] = env.parcels.remove(&ParcelId(i as u32)).expect("bound above");
+        }
+    }
+    Ok(Some(state))
+}
+
 /// Frames each chain runs: settle, plan and compile, promote, then the fused plan.
 const FRAMES: usize = 5;
 
 /// A fusing scheme against an unfused twin over identical tensors, frame by frame:
-/// byte for byte as recorded, within the host model's bound when relaxed. Returns
-/// whether the planner promoted a semantic region.
+/// byte for byte as recorded, within the host model's bound when relaxed.
+///
+/// As recorded, the last frame is also checked against the interpreter: when semantic
+/// regions cover the whole chain, their models evaluated over the tensors before it
+/// must store what their kernels stored.
 fn twin_case(
     device: &Runtime,
     kernels: &TensorKernels,
     spec: &ChainSpec,
     policy: ArithmeticPolicy,
-) -> Result<bool, TestCaseError> {
+) -> Result<Outcome, TestCaseError> {
     let _pins = (
         goldy::test_support::SpecializationOverride::force_disabled(),
         goldy::test_support::CbReuseOverride::force_enabled(),
@@ -488,6 +581,9 @@ fn twin_case(
         .iter()
         .map(|(_, d)| d.iter().copied().map(Bounded::exact).collect())
         .collect();
+    let never = device.capabilities().fp_contraction == FpContraction::Never;
+    let mut validated = false;
+    let mut previous: Vec<Vec<f32>> = Vec::new();
     for frame in 1..=FRAMES {
         let mut read = Vec::new();
         for (scheme, t) in &mut runs {
@@ -503,6 +599,11 @@ fn twin_case(
         if !exact {
             model(&steps, weight, cols, &mut bound);
         }
+        if exact && frame == FRAMES {
+            let mut state = std::mem::take(&mut previous);
+            state.push(weight.clone());
+            validated = translation_valid(&runs[0], steps.len(), never, state, &read[0])?;
+        }
         let (fused, unfused) = (&read[0], &read[1]);
         for (v, (f, u)) in fused.iter().zip(unfused).enumerate() {
             for (i, (&f, &u)) in f.iter().zip(u).enumerate() {
@@ -514,10 +615,7 @@ fn twin_case(
                     )
                 };
                 if exact {
-                    // Vulkan leaves the sign of a zero and the bits of a NaN open without
-                    // `SignedZeroInfNanPreserve`.
-                    let same = f.to_bits() == u.to_bits() || f == u || (f.is_nan() && u.is_nan());
-                    prop_assert!(same, "{}", what());
+                    prop_assert!(same(f, u), "{}", what());
                     continue;
                 }
                 let m = bound[v][i];
@@ -538,6 +636,7 @@ fn twin_case(
                 );
             }
         }
+        previous = read.swap_remove(0);
     }
     let report = runs[0].0.fusion_report();
     for region in &report.regions {
@@ -548,11 +647,62 @@ fn twin_case(
             region.status
         );
     }
-    Ok(report.regions.iter().any(|r| r.tier == FusionTier::Semantic))
+    Ok(Outcome {
+        semantic: report.regions.iter().any(|r| r.tier == FusionTier::Semantic),
+        validated,
+    })
+}
+
+/// What a chain covered.
+struct Outcome {
+    /// The planner promoted a semantic region.
+    semantic: bool,
+    /// The interpreter reproduced the fused frame.
+    validated: bool,
+}
+
+/// Vulkan leaves the sign of a zero and the bits of a NaN open without
+/// `SignedZeroInfNanPreserve`.
+fn same(a: f32, b: f32) -> bool {
+    a.to_bits() == b.to_bits() || a == b || (a.is_nan() && b.is_nan())
+}
+
+/// Whether the fused frame that turned `state` into `fused` is what the interpreter
+/// computes from the promoted semantic regions of `run`, when they cover all `nodes`
+/// and the device computes them bit for bit. `state` also holds the weight, last.
+fn translation_valid(
+    run: &(Scheme, Vec<Tensor>),
+    nodes: usize,
+    never: bool,
+    state: Vec<Vec<f32>>,
+    fused: &[Vec<f32>],
+) -> Result<bool, TestCaseError> {
+    let (scheme, tensors) = run;
+    let buffers: Vec<&goldy::Parcel> = tensors.iter().map(|t| &**t.buffer()).collect();
+    let models = goldy::test_support::semantic_region_models(scheme, &buffers);
+    if models.iter().map(|m| m.labels.len()).sum::<usize>() != nodes {
+        return Ok(false);
+    }
+    let Some(expected) = interpret(&models, never, state)? else {
+        return Ok(false);
+    };
+    for (v, (want, got)) in expected.iter().zip(fused).enumerate() {
+        for (i, (&want, &got)) in want.iter().zip(got).enumerate() {
+            prop_assert!(
+                same(want, got),
+                "value {v} element {i}: interpreted {want:?} ({:#010x}), fused {got:?} ({:#010x})\n{:#?}",
+                want.to_bits(),
+                got.to_bits(),
+                models.iter().map(|m| m.region.to_string()).collect::<Vec<_>>()
+            );
+        }
+    }
+    Ok(true)
 }
 
 /// One trial: `cases` random chains of `ops` under `policy`, a quarter of which must
-/// promote a semantic region.
+/// promote a semantic region and, as recorded on a device that never contracts, a
+/// quarter of which the interpreter must reproduce.
 fn run(
     device: &Runtime,
     name: &str,
@@ -561,15 +711,23 @@ fn run(
     default: u32,
 ) -> anyhow::Result<()> {
     let kernels = TensorKernels::new(device)?;
-    let semantic = Cell::new(0u32);
+    let (semantic, validated) = (Cell::new(0u32), Cell::new(0u32));
     check(name, default, chain(ops()), |spec| {
-        semantic.set(semantic.get() + u32::from(twin_case(device, &kernels, &spec, policy)?));
+        let outcome = twin_case(device, &kernels, &spec, policy)?;
+        semantic.set(semantic.get() + u32::from(outcome.semantic));
+        validated.set(validated.get() + u32::from(outcome.validated));
         Ok(())
     })?;
     anyhow::ensure!(
         semantic.get() * 4 >= cases(default),
         "only {} chains promoted a semantic region",
         semantic.get()
+    );
+    let never = device.capabilities().fp_contraction == FpContraction::Never;
+    anyhow::ensure!(
+        policy != ArithmeticPolicy::MatchRecorded || !never || validated.get() * 4 >= cases(default),
+        "only {} chains were checked against the interpreter",
+        validated.get()
     );
     Ok(())
 }
