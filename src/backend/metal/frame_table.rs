@@ -14,6 +14,65 @@ use crate::timeline::TimelineValue;
 use ::metal as mtl;
 use anyhow::{Context, Result};
 use mtl::MTLResourceOptions;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+pub(super) const PERSISTENT_ROW_COUNT: usize = (FRAME_TABLE_MAX_ROWS - FRAME_TABLE_TRANSIENT_ROWS) as usize;
+
+/// Allocator for persistent UMA frame-table rows (`FRAME_TABLE_TRANSIENT_ROWS..FRAME_TABLE_MAX_ROWS`).
+///
+/// Retained pure-compute graphs allocate a dedicated persistent row once at record
+/// time and reuse it across resubmissions without touching the transient ring or
+/// repeating the CPU staging `memcpy`. Freed rows retain their last submission
+/// token so a rotating cursor skips rows still read by in-flight GPU work without
+/// blocking.
+pub(super) struct PersistentRowPool {
+    in_use: Vec<bool>,
+    tokens: Arc<[AtomicU64]>,
+    cursor: usize,
+}
+
+impl PersistentRowPool {
+    pub(super) fn new(count: usize) -> Self {
+        let tokens: Vec<AtomicU64> = (0..count).map(|_| AtomicU64::new(0)).collect();
+        Self {
+            in_use: vec![false; count],
+            tokens: tokens.into(),
+            cursor: 0,
+        }
+    }
+
+    pub(super) fn tokens(&self) -> Arc<[AtomicU64]> {
+        Arc::clone(&self.tokens)
+    }
+
+    /// Pick a free persistent row (`>= FRAME_TABLE_TRANSIENT_ROWS`) whose prior
+    /// submission has retired (`last_token <= completed`), advancing a rotating
+    /// cursor so churned graphs spread across retired rows without waiting.
+    pub(super) fn try_alloc(&mut self, completed: TimelineValue) -> Option<u32> {
+        let len = self.in_use.len();
+        if len == 0 {
+            return None;
+        }
+        for step in 0..len {
+            let idx = (self.cursor + step) % len;
+            if !self.in_use[idx] && self.tokens[idx].load(Ordering::Acquire) <= completed {
+                self.in_use[idx] = true;
+                self.cursor = (idx + 1) % len;
+                return Some(FRAME_TABLE_TRANSIENT_ROWS + idx as u32);
+            }
+        }
+        None
+    }
+
+    pub(super) fn free(&mut self, row: u32) {
+        if let Some(idx) = row.checked_sub(FRAME_TABLE_TRANSIENT_ROWS) {
+            if let Some(slot) = self.in_use.get_mut(idx as usize) {
+                *slot = false;
+            }
+        }
+    }
+}
 
 /// Ring guard for N-frame table row reuse (pure bookkeeping — unit-tested first).
 pub(super) struct FrameTableRing {
@@ -77,6 +136,7 @@ pub(super) struct MetalFrameTable {
     /// CPU staging copy. `None` on Apple silicon, where `table` itself is Shared.
     staging: Option<mtl::Buffer>,
     ring: FrameTableRing,
+    persistent: PersistentRowPool,
 }
 
 impl MetalFrameTable {
@@ -113,7 +173,12 @@ impl MetalFrameTable {
             table,
             staging,
             ring: FrameTableRing::new(FRAME_TABLE_TRANSIENT_ROWS),
+            persistent: PersistentRowPool::new(PERSISTENT_ROW_COUNT),
         }
+    }
+
+    pub(super) fn persistent_tokens(&self) -> Arc<[AtomicU64]> {
+        self.persistent.tokens()
     }
 
     pub(super) fn staging_buffer(&self) -> Option<&mtl::BufferRef> {
@@ -160,6 +225,34 @@ impl MetalFrameTable {
 
     pub(super) fn record_submission(&mut self, row: u32, token: TimelineValue) {
         self.ring.record(row, token);
+    }
+
+    /// Allocate a persistent row on UMA (`self.staging.is_none()`) and copy `staging_data` once.
+    pub(super) fn try_alloc_and_write_persistent_row(
+        &mut self,
+        staging_data: &[u32],
+        completed: TimelineValue,
+    ) -> Result<Option<u32>> {
+        if self.staging.is_some() {
+            return Ok(None);
+        }
+        let Some(row) = self.persistent.try_alloc(completed) else {
+            return Ok(None);
+        };
+        let row_u32s = FRAME_TABLE_ROW_STRIDE as usize;
+        let copy_u32s = staging_data.len().min(row_u32s).min(FRAME_TABLE_TABLE_U32S);
+        let src = &staging_data[0..copy_u32s];
+        let table_ptr = self.table.contents() as *mut u32;
+        anyhow::ensure!(!table_ptr.is_null(), "frame table buffer has null contents");
+        let dest_ptr = unsafe { (table_ptr as *mut u8).add(row_byte_offset(row) as usize) as *mut u32 };
+        unsafe {
+            std::ptr::copy_nonoverlapping(src.as_ptr(), dest_ptr, copy_u32s);
+        }
+        Ok(Some(row))
+    }
+
+    pub(super) fn free_persistent_row(&mut self, row: u32) {
+        self.persistent.free(row);
     }
 }
 
@@ -263,6 +356,29 @@ pub(super) fn run_prologue_for_device(
 
 pub(super) fn record_submission_for_device(ld: &LogicalDevice, row: u32, token: TimelineValue) {
     ld.frame_table.lock().unwrap().record_submission(row, token);
+}
+
+pub(super) fn try_alloc_persistent_row_for_device(
+    state: &super::types::MetalState,
+    device_handle: super::DeviceHandle,
+    ld: &LogicalDevice,
+    staging_data: &[u32],
+) -> Result<Option<u32>> {
+    let completed = super::context::device_retired(state, device_handle);
+    let mut ft = ld.frame_table.lock().unwrap();
+    ft.try_alloc_and_write_persistent_row(staging_data, completed)
+}
+
+pub(super) fn record_persistent_submission_for_device(ld: &LogicalDevice, row: u32, token: TimelineValue) {
+    if let Some(idx) = row.checked_sub(FRAME_TABLE_TRANSIENT_ROWS) {
+        if let Some(slot) = ld.persistent_row_tokens.get(idx as usize) {
+            slot.fetch_max(token, Ordering::Release);
+        }
+    }
+}
+
+pub(super) fn free_persistent_row_for_device(ld: &LogicalDevice, row: u32) {
+    ld.frame_table.lock().unwrap().free_persistent_row(row);
 }
 
 /// Merge graph-level staging with render-local staging (render non-zero wins).
@@ -557,5 +673,30 @@ mod tests {
                 "row {row}: absolute table index should be {expected}"
             );
         }
+    }
+
+    #[test]
+    fn persistent_pool_skips_in_flight_freed_rows_and_reuses_after_retirement() {
+        let mut pool = PersistentRowPool::new(4);
+        let tokens = pool.tokens();
+
+        let r0 = pool.try_alloc(0).expect("row 8");
+        assert_eq!(r0, FRAME_TABLE_TRANSIENT_ROWS);
+        tokens[(r0 - FRAME_TABLE_TRANSIENT_ROWS) as usize].store(10, Ordering::Release);
+        pool.free(r0);
+
+        // r0 is freed, but its GPU token (10) has not retired at completed=5.
+        let r1 = pool.try_alloc(5).expect("rotates to row 9 without waiting");
+        assert_eq!(r1, FRAME_TABLE_TRANSIENT_ROWS + 1);
+        let r2 = pool.try_alloc(5).expect("row 10");
+        let r3 = pool.try_alloc(5).expect("row 11");
+        assert_eq!(r2, FRAME_TABLE_TRANSIENT_ROWS + 2);
+        assert_eq!(r3, FRAME_TABLE_TRANSIENT_ROWS + 3);
+
+        // All other rows are in_use and r0 is still in flight -> returns None cleanly.
+        assert_eq!(pool.try_alloc(9), None);
+
+        // Once completed reaches 10, r0 is immediately reusable.
+        assert_eq!(pool.try_alloc(10), Some(r0));
     }
 }

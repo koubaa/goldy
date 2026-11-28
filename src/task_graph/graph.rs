@@ -1960,6 +1960,80 @@ fn submit_resolved_ir_partitions_replay(
                     boundary.last_render_tv,
                 );
                 let merged = sidecar.merge_sync(sync.as_ref());
+
+                if static_plan.partitions[part_idx].can_retain {
+                    let merged_fp = merged_compute_render_fp(partition_fps[part_idx], partition_fps[part_idx + 1]);
+                    let slot_key = {
+                        let _tz = crate::tracy_zone!("goldy.partition_loop.upload_compute_slot_key");
+                        let d0 = &static_plan.partitions[part_idx].deposit_ids;
+                        let d1 = &static_plan.partitions[part_idx + 1].deposit_ids;
+                        if d1.is_empty() {
+                            dynamic_partition_slot_key_precomputed(merged_fp, present_slots, &[], d0, &resolver)
+                        } else {
+                            let mut combined = Vec::with_capacity(d0.len() + d1.len());
+                            combined.extend_from_slice(d0);
+                            combined.extend_from_slice(d1);
+                            combined.sort_unstable();
+                            combined.dedup();
+                            dynamic_partition_slot_key_precomputed(merged_fp, present_slots, &[], &combined, &resolver)
+                        }
+                    };
+                    let already_retained = replay.partition_slot_keys[part_idx]
+                        .as_ref()
+                        .is_some_and(|s| s.contains(&slot_key));
+                    if already_retained {
+                        let _tz = crate::tracy_zone!("goldy.resubmit.upload_compute_fused");
+                        if let Some(tv) = backend_try_resubmit_retained(session, ctx, slot_key, merged.as_ref())? {
+                            last_tv = tv;
+                            result.resubmit_hits += 1;
+                            replay.record_merged_last_tvs(part_idx, last_tv);
+                            boundary.record(separate, false, last_tv);
+                            apply_partition_epoch_stamps(
+                                resource_stamps,
+                                stamp_targets,
+                                stamp_ctx,
+                                ir,
+                                &merged_waves,
+                                last_tv,
+                            );
+                            consume_partition_deposits(
+                                &static_plan.partitions[part_idx].deposit_ids,
+                                &mut deposit_claims,
+                                last_tv,
+                            );
+                            *partial_tv = last_tv;
+                            *partial = result.clone();
+                            part_idx += 2;
+                            continue;
+                        }
+                    }
+
+                    let graph_cmds = {
+                        let _tz = crate::tracy_zone!("goldy.partition_loop.upload_compute_retain_emit");
+                        analysis::emit_graph_commands_for_waves(ir, &merged_waves, Some(&resolver))?
+                    };
+                    let _tz = crate::tracy_zone!("goldy.submit_partition.upload_compute_record");
+                    ensure_partition_retired_before_rerecord(session, context, replay.partition_last_tv[part_idx])?;
+                    last_tv = backend_submit_graph_and_retain(session, ctx, &graph_cmds, slot_key, merged.as_ref())?;
+                    replay.partition_slot_keys[part_idx]
+                        .get_or_insert_with(std::collections::HashSet::new)
+                        .insert(slot_key);
+                    replay.install_keys(context, &[part_idx, part_idx + 1], merged_fp);
+                    replay.record_merged_last_tvs(part_idx, last_tv);
+                    result.records += 1;
+                    boundary.record(separate, false, last_tv);
+                    apply_partition_epoch_stamps(resource_stamps, stamp_targets, stamp_ctx, ir, &merged_waves, last_tv);
+                    consume_partition_deposits(
+                        &static_plan.partitions[part_idx].deposit_ids,
+                        &mut deposit_claims,
+                        last_tv,
+                    );
+                    *partial_tv = last_tv;
+                    *partial = result.clone();
+                    part_idx += 2;
+                    continue;
+                }
+
                 let cmds = {
                     let _tz = crate::tracy_zone!("goldy.partition_loop.upload_compute_emit");
                     analysis::emit_waves_to_commands(ir, &merged_waves, Some(&resolver))?
@@ -1971,6 +2045,8 @@ fn submit_resolved_ir_partitions_replay(
                 boundary.record(separate, false, last_tv);
                 apply_partition_epoch_stamps(resource_stamps, stamp_targets, stamp_ctx, ir, &merged_waves, last_tv);
                 consume_waves_deposits(ir, &merged_waves, &mut deposit_claims, last_tv);
+                *partial_tv = last_tv;
+                *partial = result.clone();
                 part_idx += 2;
                 continue;
             }
@@ -3561,6 +3637,37 @@ mod slice_retention_tests {
             "fused upload backing must be parked at its submission epoch"
         );
         assert_ne!(partial_tv, 0, "mock submit must produce a nonzero epoch");
+
+        // Second submission reuses the parked deposit backing and hits the retained
+        // merged command buffer instead of re-emitting waves standalone.
+        let handle2 = pool.take_or_alloc(&ctx, 64, 1).unwrap();
+        assert_eq!(handle2, handle);
+        let claim2 = crate::exchange::DepositClaim::new(handle2, 64, Arc::clone(&pool));
+        uploads.insert(0, claim2.resolved());
+        deposit_claims.insert(0, Some(claim2));
+        let mut partial2 = PartitionSubmitResult::default();
+        let mut partial_tv2 = partial_tv;
+        let (_, res2) = state
+            .submit_pipelined_and_retain_with_presents(
+                &ctx,
+                &ir,
+                &mut present_slots,
+                None,
+                &uploads,
+                &mut deposit_claims,
+                &ResourceKeyMap::default(),
+                &[],
+                true,
+                &mut partial2,
+                &mut partial_tv2,
+                &[],
+            )
+            .unwrap();
+        assert_eq!(res2.records, 0, "steady-state merged upload+compute must not re-record");
+        assert_eq!(
+            res2.resubmit_hits, 1,
+            "steady-state merged upload+compute must hit retained replay"
+        );
     }
 
     // ------------------------------------------------------------------

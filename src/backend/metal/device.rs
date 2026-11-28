@@ -201,6 +201,7 @@ pub(super) fn create(state: &mut MetalState, adapter_id: u32) -> Result<DeviceHa
         argument_encoder.as_ref(),
         memory.discrete,
     );
+    let persistent_row_tokens = frame_table.persistent_tokens();
 
     let handle = state.next_device_handle;
     state.next_device_handle += 1;
@@ -226,6 +227,7 @@ pub(super) fn create(state: &mut MetalState, adapter_id: u32) -> Result<DeviceHa
         sampler_encoder,
         accel_encoder,
         frame_table: Mutex::new(frame_table),
+        persistent_row_tokens,
         descriptors: Arc::new(Mutex::new(DescriptorRegistry::new())),
         timeline_next: Arc::new(AtomicU64::new(1)),
         timeline_scheduled_max: AtomicU64::new(0),

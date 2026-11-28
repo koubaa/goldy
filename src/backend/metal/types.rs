@@ -661,6 +661,8 @@ pub(crate) struct MetalSubmissionContext {
     pub device: super::DeviceHandle,
     pub timeline_event: SharedEvent,
     pub timeline_waiter: TimelineWaiter,
+    /// Cumulative non-overlapping hardware GPU execution timing on this context.
+    pub gpu_timing: Arc<crate::context::GpuTimingAccumulator>,
     /// How long, in nanoseconds, the last host wait for a command buffer took.
     pub host_wait_estimate_ns: Arc<std::sync::atomic::AtomicU64>,
     pub signal_queue: std::sync::Arc<crate::signal::SignalQueue>,
@@ -697,6 +699,13 @@ pub(crate) struct MetalSubmissionContext {
 /// Retained graph IR plus bindless slots baked at record time.
 pub(crate) struct MetalRetainedGraph {
     pub commands: std::sync::Arc<[super::super::GraphCommand]>,
+    /// Flat compute slice when the graph contains zero render passes and zero
+    /// staging-belt/texture uploads, enabling fast lock-light replay.
+    pub pure_compute: Option<std::sync::Arc<[crate::backend::GpuCommand]>>,
+    /// Cached `FrameTableStaging` payload when `persistent_row` is `None`.
+    pub staging_data: Option<std::sync::Arc<[u32]>>,
+    /// Dedicated persistent row (`8..520`) in the UMA shared frame table, if allocated.
+    pub persistent_row: Option<u32>,
     /// Each slot `commands` binds, once.
     pub used_slots: std::sync::Arc<[MetalSlotKey]>,
 }
@@ -772,6 +781,8 @@ pub(crate) struct LogicalDevice {
     pub accel_encoder: Option<ArgumentEncoder>,
     /// Frame-table selector + device table (arg slots 0–1) and N-frame ring guard.
     pub frame_table: Mutex<super::frame_table::MetalFrameTable>,
+    /// Lock-free last-submission tokens for persistent frame-table rows (`8..520`).
+    pub persistent_row_tokens: Arc<[AtomicU64]>,
     /// Registry tracking resource indices in the argument buffer
     pub descriptors: Arc<Mutex<DescriptorRegistry>>,
     /// Runtime-global submission sequence (contexts signal their own shared events).

@@ -395,12 +395,28 @@ impl MemoryExchange {
     /// submission therefore includes the copy; claiming the sink only waits for
     /// that submission and reads the already-populated host staging.
     pub fn bind_host_sink(&self, scheme: &mut Scheme, source: &Parcel) -> Result<HostSink, GoldyError> {
+        self.bind_host_sink_with_depth(scheme, source, 1)
+    }
+
+    /// Bind a device buffer parcel to an eager host-readable sink backed by `depth`
+    /// independent staging slots (`depth >= 1`).
+    ///
+    /// With `depth >= 2`, a later submission rotates to an unclaimed slot while an
+    /// earlier submission's [`crate::HostView`] or [`crate::PendingHostSinkRead`] is
+    /// still live, enabling double- or triple-buffered GPU-to-host pipelining without
+    /// host stalls.
+    pub fn bind_host_sink_with_depth(
+        &self,
+        scheme: &mut Scheme,
+        source: &Parcel,
+        depth: usize,
+    ) -> Result<HostSink, GoldyError> {
         if !std::sync::Arc::ptr_eq(&self.ctx.inner, &scheme.context().inner) {
             return Err(GoldyError::Validation(
                 "MemoryExchange and Scheme belong to different contexts".into(),
             ));
         }
-        scheme.register_host_sink(source)
+        scheme.register_host_sink(source, depth)
     }
 }
 
@@ -413,27 +429,78 @@ impl std::fmt::Debug for MemoryExchange {
 /// Stable GPU-to-host memory exchange recorded in one [`Scheme`].
 ///
 /// Unlike a direct parcel withdrawal, the readback copy is part of the recorded
-/// graph. The sink has its own ledger stamp: a live [`crate::HostView`] prevents
-/// a later submission from overwriting its staging, while dropping the view
-/// permits replay immediately.
+/// graph. Each sink slot has its own ledger stamp: when every slot holds a live
+/// [`crate::HostView`], a later submission fails rather than overwriting live host
+/// memory; dropping a view immediately frees its slot for replay.
 #[derive(Clone)]
 pub struct HostSink {
     pub(crate) inner: Arc<HostSinkInner>,
 }
 
+pub(crate) struct HostSinkSlot {
+    pub(crate) handle: BufferHandle,
+    pub(crate) stamp: Arc<crate::parcel::ParcelStamp>,
+}
+
 pub(crate) struct HostSinkInner {
     pub(crate) scheme_id: u64,
+    pub(crate) sink_index: u32,
     pub(crate) ctx: Context,
-    pub(crate) handle: BufferHandle,
     pub(crate) byte_size: u64,
-    pub(crate) stamp: Arc<crate::parcel::ParcelStamp>,
+    pub(crate) slots: Vec<HostSinkSlot>,
+    pub(crate) next_cursor: std::sync::atomic::AtomicUsize,
+}
+
+impl HostSinkInner {
+    /// Choose an unclaimed slot for the next submission, preferring a GPU-settled slot.
+    pub(crate) fn select_slot_for_submit(&self, ctx: &Context) -> Result<usize, GoldyError> {
+        let ctx_handle = ctx.backend_handle();
+        let len = self.slots.len();
+        let start = self.next_cursor.load(std::sync::atomic::Ordering::Relaxed) % len;
+        let mut first_unclaimed = None;
+
+        for step in 0..len {
+            let idx = (start + step) % len;
+            let slot = &self.slots[idx];
+            slot.stamp.drain_pending_for_submit_gate(ctx_handle);
+            if slot.stamp.host_claim_count() > 0 {
+                continue;
+            }
+            if first_unclaimed.is_none() {
+                first_unclaimed = Some(idx);
+            }
+            let last_write = slot.stamp.sync.lock().unwrap().last_write.clone();
+            let settled = last_write
+                .iter()
+                .all(|(c, tv)| ctx.is_epoch_ready(crate::timeline::Epoch { context: c, value: tv }));
+            if settled {
+                self.next_cursor
+                    .store((idx + 1) % len, std::sync::atomic::Ordering::Relaxed);
+                return Ok(idx);
+            }
+        }
+
+        if let Some(idx) = first_unclaimed {
+            self.next_cursor
+                .store((idx + 1) % len, std::sync::atomic::Ordering::Relaxed);
+            return Ok(idx);
+        }
+
+        Err(GoldyError::Validation(
+            "cannot write a parcel while a host view is live; drop the HostView first".into(),
+        ))
+    }
 }
 
 impl Drop for HostSinkInner {
     fn drop(&mut self) {
-        self.stamp.mark_dead();
+        for slot in &self.slots {
+            slot.stamp.mark_dead();
+        }
         if let Ok(mut backend) = self.ctx.runtime().inner.backend.lock() {
-            backend.free_readback_buffer(self.handle);
+            for slot in &self.slots {
+                backend.free_readback_buffer(slot.handle);
+            }
         }
     }
 }
@@ -442,7 +509,8 @@ impl HostSink {
     /// Select this sink's occurrence from `submission`.
     ///
     /// Selection is non-blocking. [`crate::PendingHostSinkRead::take`] performs
-    /// the completion wait and returns the staged bytes.
+    /// the completion wait and returns the staged bytes, while
+    /// [`crate::PendingHostSinkRead::try_take`] polls without blocking.
     pub fn claim(&self, submission: &Submission) -> crate::PendingHostSinkRead {
         crate::PendingHostSinkRead::from_submission(submission, self)
     }
@@ -450,6 +518,11 @@ impl HostSink {
     /// Number of bytes copied into this sink on each submission.
     pub fn byte_size(&self) -> u64 {
         self.inner.byte_size
+    }
+
+    /// Number of independent host staging slots backing this sink.
+    pub fn depth(&self) -> usize {
+        self.inner.slots.len()
     }
 }
 

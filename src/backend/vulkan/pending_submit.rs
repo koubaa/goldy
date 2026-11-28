@@ -296,20 +296,23 @@ pub(super) fn enqueue_vulkan_submit(
     let wait_semaphores = resolve_cross_submit_waits(contexts, sync)?;
     let host_waits = resolve_host_waits(contexts, sync)?;
     let deferred_host_writes = sync.map(|s| s.deferred_host_writes.clone()).unwrap_or_default();
-    ld.submission_worker.enqueue(
-        signal_value,
-        Box::new(VulkanQueueSubmitPending {
-            ld: Arc::clone(ld),
-            queue,
-            queue_lock,
-            signal_semaphore_infos,
-            cmd,
-            wait_semaphores,
-            host_waits,
-            deferred_host_writes,
-            buffers: Arc::clone(buffers),
-        }),
-    )
+    let inline = host_waits.is_empty() && deferred_host_writes.is_empty() && ld.submission_worker.is_idle();
+    let work = Box::new(VulkanQueueSubmitPending {
+        ld: Arc::clone(ld),
+        queue,
+        queue_lock,
+        signal_semaphore_infos,
+        cmd,
+        wait_semaphores,
+        host_waits,
+        deferred_host_writes,
+        buffers: Arc::clone(buffers),
+    });
+    if inline {
+        ld.submission_worker.execute_immediately(signal_value, work)
+    } else {
+        ld.submission_worker.enqueue(signal_value, work)
+    }
 }
 
 struct VulkanPresentCopyPendingSubmit {

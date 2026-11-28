@@ -154,6 +154,9 @@ fn remove_retained_graph(state: &MetalState, ctx: ContextHandle, key: u64) -> Op
                 .lock()
                 .unwrap()
                 .unpin_retained_slots(graph.used_slots.iter().copied());
+            if let Some(row) = graph.persistent_row {
+                super::frame_table::free_persistent_row_for_device(device, row);
+            }
         }
         Some(graph)
     } else {
@@ -1798,15 +1801,43 @@ fn submit_graph_inner(
         .map(|sc_arc| sc_arc.lock().unwrap().timeline_event.as_ref().signaled_value())
         .unwrap_or(0);
 
-    let mut prologue_row = if let Some(data) = super::frame_table::extract_staging_from_graph(commands) {
+    let pure_compute_no_upload = commands.iter().all(|c| match c {
+        GraphCommand::Compute(gc) => !matches!(
+            gc,
+            GpuCommand::WriteBuffer { .. }
+                | GpuCommand::WriteTexture { .. }
+                | GpuCommand::WriteTextureRegion { .. }
+                | GpuCommand::CopyBufferToTexture { .. }
+        ),
+        GraphCommand::Render { .. } => false,
+    });
+    let staging_data = super::frame_table::extract_staging_from_graph(commands);
+    let mut allocated_persistent_row = None;
+    let mut prologue_row = if let Some(ref data) = staging_data {
         let ld = state.devices.get(&device_handle).context("Invalid device handle")?;
-        Some(super::frame_table::run_prologue_for_device(
-            state,
-            device_handle,
-            ld,
-            &data,
-            completed,
-        )?)
+        if retain_key.is_some() && pure_compute_no_upload {
+            if let Some(row) = super::frame_table::try_alloc_persistent_row_for_device(state, device_handle, ld, data)?
+            {
+                allocated_persistent_row = Some(row);
+                Some(row)
+            } else {
+                Some(super::frame_table::run_prologue_for_device(
+                    state,
+                    device_handle,
+                    ld,
+                    data,
+                    completed,
+                )?)
+            }
+        } else {
+            Some(super::frame_table::run_prologue_for_device(
+                state,
+                device_handle,
+                ld,
+                data,
+                completed,
+            )?)
+        }
     } else {
         None
     };
@@ -1987,7 +2018,11 @@ fn submit_graph_inner(
     }
     if let Some(row) = prologue_row {
         if let Some(ld) = state.devices.get(&device_handle) {
-            super::frame_table::record_submission_for_device(ld, row, signal_value);
+            if allocated_persistent_row == Some(row) {
+                super::frame_table::record_persistent_submission_for_device(ld, row, signal_value);
+            } else {
+                super::frame_table::record_submission_for_device(ld, row, signal_value);
+            }
         }
     }
     // Drain per-context deletion queue on the context's own clock (hot path),
@@ -2004,8 +2039,21 @@ fn submit_graph_inner(
     }
 
     if let Some(key) = retain_key {
+        let pure_compute = pure_compute_no_upload.then(|| {
+            let flat: Vec<GpuCommand> = commands
+                .iter()
+                .filter_map(|c| match c {
+                    GraphCommand::Compute(gc) => Some(gc.clone()),
+                    GraphCommand::Render { .. } => None,
+                })
+                .collect();
+            Arc::<[GpuCommand]>::from(flat)
+        });
         let graph = super::types::MetalRetainedGraph {
             commands: commands.into(),
+            pure_compute,
+            staging_data,
+            persistent_row: allocated_persistent_row,
             used_slots: used_slots.clone(),
         };
         if let Some(sc_arc) = state.contexts.get(&ctx) {
@@ -2017,6 +2065,9 @@ fn submit_graph_inner(
                         .lock()
                         .unwrap()
                         .unpin_retained_slots(old.used_slots.iter().copied());
+                    if let Some(old_row) = old.persistent_row {
+                        super::frame_table::free_persistent_row_for_device(device, old_row);
+                    }
                 }
             }
             if let Some(device) = state.devices.get(&device_handle) {
@@ -2059,20 +2110,140 @@ pub(super) fn try_resubmit_retained(
     key: u64,
     sync: Option<&SubmitSync>,
 ) -> Result<Option<TimelineValue>> {
-    let retained = {
-        let sc_arc = state.contexts.get(&ctx).context("Invalid context handle")?;
-        sc_arc
-            .lock()
-            .unwrap()
-            .retained_graphs
-            .get(&key)
-            .map(|g| (g.commands.clone(), g.used_slots.clone()))
+    let sc_arc = state.contexts.get(&ctx).context("Invalid context handle")?.clone();
+    let lookup = {
+        let sc = sc_arc.lock().unwrap();
+        let Some(g) = sc.retained_graphs.get(&key) else {
+            return Ok(None);
+        };
+        if let Some(ref pure_compute) = g.pure_compute {
+            let completed = sc.timeline_event.as_ref().signaled_value();
+            let gpu_idle = sc.last_committed_timeline.is_none_or(|last| completed >= last);
+            Ok((
+                Arc::clone(pure_compute),
+                Arc::clone(&g.used_slots),
+                g.persistent_row,
+                g.staging_data.clone(),
+                completed,
+                gpu_idle,
+                sc.timeline_waiter.clone(),
+                sc.timeline_event.clone(),
+            ))
+        } else {
+            Err((Arc::clone(&g.commands), Arc::clone(&g.used_slots)))
+        }
     };
-    let Some((commands, slots)) = retained else {
-        return Ok(None);
-    };
-    let tv = submit_graph_with_slots(state, ctx, &commands, None, Some(slots), sync)?;
-    Ok(Some(tv))
+
+    match lookup {
+        Ok((pure_compute, used_slots, persistent_row, staging_data, completed, gpu_idle, waiter, timeline_event)) => {
+            autoreleasepool(|| {
+                let _tz = tracy_zone!("mtl.resubmit_retained_fast");
+                if state.device_lost.load(Ordering::Relaxed) {
+                    anyhow::bail!("GPU device is lost (earlier wait timed out); refusing to submit new work");
+                }
+                let device_handle = super::context::context_device(state, ctx);
+                let ld = state
+                    .devices
+                    .get(&device_handle)
+                    .context("Invalid device handle")?
+                    .clone();
+
+                let prologue_row = if let Some(row) = persistent_row {
+                    Some(row)
+                } else if let Some(ref data) = staging_data {
+                    Some(super::frame_table::run_prologue_for_device(
+                        state,
+                        device_handle,
+                        &ld,
+                        data,
+                        completed,
+                    )?)
+                } else {
+                    None
+                };
+
+                let (_capture_session, owned_command_buffer) = {
+                    let capture_session = super::metal_capture::CaptureSession::start(ld.command_queue.as_ref());
+                    let cb = ld.command_queue.new_command_buffer().to_owned();
+                    if capture_session.is_active() {
+                        cb.set_label("goldy.capture.resubmit_retained");
+                    }
+                    (capture_session, cb)
+                };
+                let command_buffer_ref = owned_command_buffer.as_ref();
+                encode_wait_for_epochs(state, command_buffer_ref, sync)?;
+
+                let mut accel_uploads = Vec::new();
+                {
+                    let residency = resolve_context_residency(state, ctx, &ld);
+                    let mut belt_idx = 0usize;
+                    let mut tex_idx = 0usize;
+                    record_commands_to_buffer(
+                        state,
+                        command_buffer_ref,
+                        &ld,
+                        &residency,
+                        &pure_compute,
+                        &[],
+                        &[],
+                        &mut belt_idx,
+                        &mut tex_idx,
+                        gpu_idle,
+                        prologue_row,
+                        &mut accel_uploads,
+                    )?;
+                }
+
+                let signal_value = super::pending_submit::preallocate_device_timeline(&ld);
+                ld.descriptors
+                    .lock()
+                    .unwrap()
+                    .record_slot_usage(ctx, signal_value, used_slots.iter().copied());
+                let host_sidecar = resolve_host_sidecar(state, sync)?;
+                super::pending_submit::enqueue_metal_commit(
+                    &ld,
+                    owned_command_buffer,
+                    signal_value,
+                    timeline_event,
+                    waiter,
+                    host_sidecar,
+                    Some(Arc::clone(&sc_arc)),
+                    "graph",
+                    false,
+                    None,
+                )?;
+
+                if let Some(row) = prologue_row {
+                    if persistent_row == Some(row) {
+                        super::frame_table::record_persistent_submission_for_device(&ld, row, signal_value);
+                    } else {
+                        super::frame_table::record_submission_for_device(&ld, row, signal_value);
+                    }
+                }
+
+                {
+                    let mut sc = sc_arc.lock().unwrap();
+                    sc.last_committed_timeline = Some(signal_value);
+                    sc.last_submitted_seq = signal_value;
+                    for buffer in accel_uploads.drain(..) {
+                        sc.deletion_queue
+                            .queue(signal_value, super::types::PendingDeletion::AccelUpload { buffer });
+                    }
+                    let ctx_signaled = sc.timeline_event.as_ref().signaled_value();
+                    super::drain_context_deletion_queue_up_to(&ld, &mut sc.deletion_queue, ctx_signaled);
+                }
+                let retired = super::context::device_retired(state, device_handle);
+                super::process_device_deletions_up_to(state, device_handle, retired);
+                maybe_log_mem_diag(&ld);
+
+                Ok(Some(signal_value))
+            })
+        }
+        Err((commands, slots)) => {
+            let tv = submit_graph_with_slots(state, ctx, &commands, None, Some(slots), sync)?;
+            Ok(Some(tv))
+        }
+    }
 }
 
 /// Drop the retained graph entry for `key` on this context.

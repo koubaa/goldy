@@ -444,6 +444,14 @@ impl GpuBackend for MetalBackend {
         Some(std::sync::Arc::new(MetalContextGpuProgress { sc }))
     }
 
+    fn clone_context_gpu_timing(&self, ctx: ContextHandle) -> std::sync::Arc<crate::context::GpuTimingAccumulator> {
+        self.state
+            .contexts
+            .get(&ctx)
+            .map(|sc| std::sync::Arc::clone(&sc.lock().unwrap().gpu_timing))
+            .unwrap_or_default()
+    }
+
     fn clone_context_reclamation_scope(
         &self,
         ctx: ContextHandle,
