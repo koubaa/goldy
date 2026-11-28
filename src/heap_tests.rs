@@ -124,17 +124,23 @@ mod heap_tests {
                     .unwrap()
             })
             .collect();
+        eprintln!("HEAPTRACE test: after big allocs {:?}", device.buffer_heap_stats());
         let overflow_during = device.buffer_heap_stats().unwrap().overflow_count;
         assert!(overflow_during > 0, "should have overflow with 3×32MB buffers");
 
         // Drop the big buffers.
+        eprintln!("HEAPTRACE test: dropping big buffers");
         drop(big_bufs);
+        eprintln!("HEAPTRACE test: second submit");
 
         // Submit + wait so the deletion queue processes the drops.
         let tv2 = scheme_submit_pipelined(&ctx);
         ctx.wait_until(tv2).unwrap();
+        eprintln!("HEAPTRACE test: waited tv2={tv2}; flushing");
         ctx.flush_deferred_deletions();
+        eprintln!("HEAPTRACE test: compacting");
         device.compact_overflow_heaps();
+        eprintln!("HEAPTRACE test: after compact {:?}", device.buffer_heap_stats());
 
         let overflow_after = device.buffer_heap_stats().unwrap().overflow_count;
         assert!(

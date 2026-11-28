@@ -285,6 +285,57 @@ jobs:
             --test scheme_compute_integration \
             --test scheme_screenshot_tests
 
+  # TEMPORARY diagnostic for buffer_drop_frees_heap_space_after_flush (reverted after).
+  metal-heap-diag:
+    name: Metal heap diagnostic (temporary)
+    runs-on: macos-15
+    env:
+      MTL_DEBUG_LAYER: "1"
+      MTL_SHADER_VALIDATION: "1"
+      GOLDY_METAL_PLACEMENT: discrete
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Download Slang compiler
+        run: |
+          cd slang
+          chmod +x download.sh
+          ./download.sh
+          SLANG_DIR="$(pwd)/bin/macos-aarch64"
+          echo "GOLDY_SLANG_PATH=$SLANG_DIR/libslang.dylib" >> $GITHUB_ENV
+          echo "SLANG_LIB_DIR=$SLANG_DIR" >> $GITHUB_ENV
+      - name: Loop heap_tests (this branch, traced single test + module)
+        env:
+          DYLD_LIBRARY_PATH: ${{ env.SLANG_LIB_DIR }}
+        run: |
+          mkdir -p diag
+          cargo test --lib heap_tests --no-run
+          f=0; for i in $(seq 1 30); do
+            GOLDY_HEAP_TRACE=1 cargo test -q --lib heap_tests::heap_tests::buffer_drop_frees_heap_space_after_flush -- --exact --nocapture > diag/single-$i.log 2>&1 || { f=$((f+1)); echo "single $i FAILED"; }
+          done; echo "SINGLE branch failures: $f/30"
+          f=0; for i in $(seq 1 50); do
+            GOLDY_HEAP_TRACE=1 cargo test -q --lib heap_tests > diag/module-$i.log 2>&1 || { f=$((f+1)); echo "module $i FAILED"; }
+          done; echo "MODULE branch failures: $f/50"
+      - name: Loop heap_tests (main)
+        env:
+          DYLD_LIBRARY_PATH: ${{ env.SLANG_LIB_DIR }}
+        run: |
+          git worktree add ../main origin/main
+          cd ../main
+          cp -r ../goldy/slang/bin slang/ || true
+          cargo test --lib heap_tests --no-run
+          f=0; for i in $(seq 1 50); do
+            cargo test -q --lib heap_tests > ../goldy/diag/main-module-$i.log 2>&1 || { f=$((f+1)); echo "main module $i FAILED"; }
+          done; echo "MODULE main failures: $f/50"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: metal-heap-diag
+          path: diag/
+
   # Intel macOS (paravirtual GPU). The probe records whether Shared / Managed /
   # Private MTLHeaps are accepted. A nil heap or a missing Argument Buffers
   # Tier 2 means this VM cannot run Goldy, so those outcomes are logged and the
