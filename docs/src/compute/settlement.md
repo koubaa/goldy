@@ -59,19 +59,47 @@ let mut submission = scheme.submit()?;
 // Present
 (&mut submission >> &transaction).take()?;
 
-// Host claim — wait + mapped pointer or staged copy.
+// On-demand parcel read — wait + mapped pointer or staged copy.
 let view = (&mut submission >> &parcel).take::<u32>()?;
+
+// Scheme-recorded host sink (`MemoryExchange::bind_host_sink`) — copy was
+// already recorded in `scheme`; `take` only waits and borrows the sink staging.
+let sink_view = (&mut submission >> &sink).take::<f32>()?;
 ```
 
 A live linear claim is unsettled until `consume` or `discard`. Dropping an unsettled claim
-discards it.
+discards it. While a [`HostView`](https://docs.rs/goldy/latest/goldy/struct.HostView.html) (or
+selected [`PendingHostSinkRead`](https://docs.rs/goldy/latest/goldy/struct.PendingHostSinkRead.html))
+is alive, a later submission that writes the underlying parcel or sink fails validation rather
+than racing or blocking; drop the view before the next write.
+
+### Non-blocking deferred readback
+
+Host read claims intentionally expose blocking `take()` rather than a separate `try_take()`
+poller. To overlap CPU work with readback (for example one-frame-behind counter feedback),
+hold the [`Submission`](https://docs.rs/goldy/latest/goldy/struct.Submission.html) receipt across
+frames and check `submission.is_settled()` *before* selecting `>>`:
+
+```rust
+if let Some(mut prev) = pending_submission.take() {
+    if prev.is_settled() {
+        let counters = (&mut prev >> &counter_buf).take::<u32>()?;
+        let observed = counters[0];
+        drop(counters); // release host claim before submitting the next write
+        apply_feedback(observed);
+    } else {
+        pending_submission = Some(prev);
+    }
+}
+```
 
 Memory deposits follow the same grammar internally (`Transaction` → claim at submit →
 consume at the copy dispatch) but the program never authors the claim. `bind_deposit`
 records copy topology; `(&deposit << &data)?` (or [`DepositTransaction::write`](https://docs.rs/goldy/latest/goldy/struct.DepositTransaction.html))
 prepares the occurrence for this submission; submit claims it; graph execution consumes it.
-Exchange staging is retired locally and is not a parcel-ledger entry. Destination RAW/WAR
-ordering remains enforced.
+Exchange staging is retired locally in the context's `DepositExchangePool` (allocating
+additional staging backings automatically when earlier submissions are still in flight) and
+is not a parcel-ledger entry. Destination RAW/WAR ordering remains enforced.
 
 ## Multi-frame pipelining
 
