@@ -1171,8 +1171,11 @@ struct MetalCommandBufferBlockingWait {
 impl MetalCommandBufferBlockingWait {
     /// Shortest predicted wait worth polling for.
     const MIN_PREDICTED: std::time::Duration = std::time::Duration::from_micros(200);
-    /// How far ahead of the predicted completion polling starts.
+    /// Minimum lead ahead of the predicted completion when polling starts.
     const POLL_LEAD: std::time::Duration = std::time::Duration::from_micros(200);
+    /// Cap on pre-completion and post-completion event polling so multi-millisecond
+    /// submissions sleep on the condvar instead of burning thread CPU time in `wfe`.
+    const MAX_POLL_WINDOW: std::time::Duration = std::time::Duration::from_micros(500);
 
     /// Block, then poll, toward the predicted completion; `false` if not observed.
     fn poll_predicted(&self, start: std::time::Instant, predicted: std::time::Duration) -> bool {
@@ -1180,8 +1183,10 @@ impl MetalCommandBufferBlockingWait {
         if predicted < Self::MIN_PREDICTED {
             return false;
         }
-        let poll_from = predicted.mul_f32(0.9).saturating_sub(Self::POLL_LEAD);
-        let poll_until = predicted + (predicted / 4).max(Self::POLL_LEAD);
+        let lead = (predicted / 10).clamp(Self::POLL_LEAD, Self::MAX_POLL_WINDOW);
+        let grace = (predicted / 4).clamp(Self::POLL_LEAD, Self::MAX_POLL_WINDOW);
+        let poll_from = predicted.saturating_sub(lead);
+        let poll_until = predicted + grace;
         if !poll_from.is_zero() && self.waiter.wait_until(self.value, poll_from) {
             return true;
         }

@@ -44,6 +44,14 @@ impl NetAccess {
             self.write_kinds |= barrier_kind;
         }
     }
+
+    fn union(&mut self, other: Self) {
+        self.reads |= other.reads;
+        self.writes |= other.writes;
+        self.read_kinds |= other.read_kinds;
+        self.read_pipeline_kinds |= other.read_pipeline_kinds;
+        self.write_kinds |= other.write_kinds;
+    }
 }
 
 /// Canonical resource key for per-unit ledger (whole buffer, buffer range, texture, or RT).
@@ -818,6 +826,7 @@ impl CrossSubmitScratch {
     ///
     /// Clean retained submits cache these inputs so the hot path only reads
     /// current epochs and derives waits; it does not rescan GraphIR.
+    #[allow(dead_code)]
     pub fn plan_precomputed(
         &mut self,
         net: &ResourceKeyMap<NetAccess>,
@@ -841,6 +850,222 @@ impl CrossSubmitScratch {
             );
         }
         &self.submit_sync
+    }
+
+    /// Plan cross-submit sync from pre-folded per-stamp entries.
+    ///
+    /// Many sub-range views on one slab or packed buffer share a single
+    /// [`ParcelStamp`] and barrier handle. Folding them once when building the
+    /// static partition plan avoids rebuilding `registry_index` and re-locking
+    /// the same stamp hundreds of times per partition.
+    pub(crate) fn plan_folded(
+        &mut self,
+        folded: &FoldedPartitionStamps,
+        submitting_ctx: ContextHandle,
+        separate_graphics: bool,
+    ) -> &SubmitSync {
+        self.wait_map.clear();
+        self.cpu_wait_map.clear();
+        self.submit_sync.prologue.buffers.clear();
+        self.submit_sync.prologue.textures.clear();
+        self.submit_sync.prologue.transient_ids.clear();
+        self.submit_sync.waits.clear();
+        self.submit_sync.cpu_waits.clear();
+        {
+            let _tz = crate::tracy_zone!("goldy.cross_sync.compute_sync_folded");
+            for entry in &folded.hazards {
+                let sync = entry.stamp.sync.lock().unwrap();
+                apply_cross_submit_hazards_for_resource(
+                    entry.carrier_key,
+                    entry.access,
+                    &sync,
+                    submitting_ctx,
+                    separate_graphics,
+                    &mut self.submit_sync.prologue,
+                    &mut self.wait_map,
+                    &mut self.cpu_wait_map,
+                );
+            }
+            for entry in &folded.aliased_hazards {
+                let mut merged = ResourceSync::default();
+                for (idx, stamp) in entry.stamps.iter().enumerate() {
+                    let sync = stamp.sync.lock().unwrap();
+                    if idx == 0 {
+                        merged = sync.clone();
+                    } else {
+                        for (ctx, tv) in sync.last_write.iter() {
+                            let kinds = sync.last_write_kinds.get(ctx).unwrap_or(WRITE_KINDS_COMPUTE_TRANSFER);
+                            merged.record_write(ctx, tv, kinds);
+                        }
+                        for (ctx, tv) in sync.last_reads.iter() {
+                            merged.record_read(ctx, tv);
+                        }
+                        for (ctx, tv) in sync.foreign_reads.iter() {
+                            merged.record_foreign_read(ctx, tv);
+                        }
+                    }
+                }
+                apply_cross_submit_hazards_for_resource(
+                    entry.carrier_key,
+                    entry.access,
+                    &merged,
+                    submitting_ctx,
+                    separate_graphics,
+                    &mut self.submit_sync.prologue,
+                    &mut self.wait_map,
+                    &mut self.cpu_wait_map,
+                );
+            }
+            self.submit_sync
+                .waits
+                .extend(self.wait_map.drain().map(|(context, value)| Epoch { context, value }));
+            self.submit_sync.waits.sort_by_key(|e| (e.context, e.value));
+            self.submit_sync.cpu_waits.extend(
+                self.cpu_wait_map
+                    .drain()
+                    .map(|(context, value)| Epoch { context, value }),
+            );
+            self.submit_sync.cpu_waits.sort_by_key(|e| (e.context, e.value));
+        }
+        &self.submit_sync
+    }
+}
+
+fn carrier_key_for_barrier(key: ResourceKey) -> ResourceKey {
+    match key {
+        ResourceKey::Buffer(h) | ResourceKey::BufferRange { parent: h, .. } => ResourceKey::Buffer(h),
+        other => other,
+    }
+}
+
+pub(crate) struct FoldedHazardEntry {
+    carrier_key: ResourceKey,
+    access: NetAccess,
+    stamp: Arc<ParcelStamp>,
+}
+
+pub(crate) struct FoldedAliasedHazardEntry {
+    carrier_key: ResourceKey,
+    access: NetAccess,
+    stamps: Vec<Arc<ParcelStamp>>,
+}
+
+pub(crate) struct FoldedStampUpdate {
+    stamp: Arc<ParcelStamp>,
+    writes: bool,
+    write_kind_bits: u8,
+    reads: bool,
+}
+
+/// Pre-folded per-partition stamp table deduplicating sub-range keys that share
+/// a single [`ParcelStamp`] and barrier handle.
+#[derive(Default)]
+pub(crate) struct FoldedPartitionStamps {
+    hazards: Vec<FoldedHazardEntry>,
+    aliased_hazards: Vec<FoldedAliasedHazardEntry>,
+    updates: Vec<FoldedStampUpdate>,
+}
+
+impl FoldedPartitionStamps {
+    pub(crate) fn build(
+        net: &ResourceKeyMap<NetAccess>,
+        registry: &[(ResourceKey, Arc<ParcelStamp>)],
+        resource_stamps: &ResourceKeyMap<Arc<ParcelStamp>>,
+    ) -> Self {
+        let mut reg_index: ResourceKeyMap<usize> = ResourceKeyMap::default();
+        for (i, (key, _)) in registry.iter().enumerate() {
+            reg_index.entry(*key).or_insert(i);
+        }
+        let mut by_buffer = BufferKeyIndex::default();
+        let mut hazards: Vec<FoldedHazardEntry> = Vec::new();
+        let mut hazard_slots: FxHashMap<(ResourceKey, usize), usize> = FxHashMap::default();
+        let mut aliased_hazards: Vec<FoldedAliasedHazardEntry> = Vec::new();
+
+        let mut fold_single = |carrier_key: ResourceKey, access: NetAccess, stamp: &Arc<ParcelStamp>| {
+            let stamp_id = Arc::as_ptr(stamp) as usize;
+            if let Some(&slot) = hazard_slots.get(&(carrier_key, stamp_id)) {
+                hazards[slot].access.union(access);
+            } else {
+                let slot = hazards.len();
+                hazards.push(FoldedHazardEntry {
+                    carrier_key,
+                    access,
+                    stamp: Arc::clone(stamp),
+                });
+                hazard_slots.insert((carrier_key, stamp_id), slot);
+            }
+        };
+
+        for (key, access) in net {
+            let carrier = carrier_key_for_barrier(*key);
+            if let Some(&i) = reg_index.get(key) {
+                fold_single(carrier, *access, &registry[i].1);
+                continue;
+            }
+            let Some(buffer) = key.buffer() else {
+                continue;
+            };
+            let mut matched_stamps: Vec<Arc<ParcelStamp>> = Vec::new();
+            let mut seen_ids: FxHashSet<usize> = FxHashSet::default();
+            for i in by_buffer.of(buffer, registry) {
+                let (reg_key, reg_stamp) = &registry[i];
+                if resource_keys_alias(*reg_key, *key) && seen_ids.insert(Arc::as_ptr(reg_stamp) as usize) {
+                    matched_stamps.push(Arc::clone(reg_stamp));
+                }
+            }
+            match matched_stamps.len() {
+                0 => {}
+                1 => fold_single(carrier, *access, &matched_stamps[0]),
+                _ => aliased_hazards.push(FoldedAliasedHazardEntry {
+                    carrier_key: carrier,
+                    access: *access,
+                    stamps: matched_stamps,
+                }),
+            }
+        }
+
+        let mut updates: Vec<FoldedStampUpdate> = Vec::new();
+        let mut update_slots: FxHashMap<usize, usize> = FxHashMap::default();
+        for (key, access) in net {
+            let Some(stamp) = resource_stamps.get(key) else {
+                continue;
+            };
+            let stamp_id = Arc::as_ptr(stamp) as usize;
+            let write_bits = if access.writes { access.write_kinds.bits() } else { 0 };
+            if let Some(&slot) = update_slots.get(&stamp_id) {
+                updates[slot].writes |= access.writes;
+                updates[slot].write_kind_bits |= write_bits;
+                updates[slot].reads |= access.reads;
+            } else {
+                let slot = updates.len();
+                updates.push(FoldedStampUpdate {
+                    stamp: Arc::clone(stamp),
+                    writes: access.writes,
+                    write_kind_bits: write_bits,
+                    reads: access.reads,
+                });
+                update_slots.insert(stamp_id, slot);
+            }
+        }
+
+        Self {
+            hazards,
+            aliased_hazards,
+            updates,
+        }
+    }
+}
+
+/// Record post-submit epochs using pre-folded per-stamp entries.
+pub(crate) fn apply_folded_stamp_updates(folded: &FoldedPartitionStamps, ctx: crate::backend::ContextHandle, tv: u64) {
+    for u in &folded.updates {
+        let mut sync = u.stamp.sync.lock().unwrap();
+        if u.writes {
+            sync.record_write(ctx, tv, u.write_kind_bits);
+        }
+        if u.reads {
+            sync.record_read(ctx, tv);
+        }
     }
 }
 
@@ -1998,5 +2223,98 @@ mod tests {
             sync.waits.is_empty(),
             "non-overlapping producers must not contribute waits"
         );
+    }
+
+    #[test]
+    fn folded_partition_stamps_match_precomputed_sync_and_updates() {
+        let ctx_local: ContextHandle = 1;
+        let ctx_peer: ContextHandle = 2;
+        let slab_buf = 10u64;
+        let split_buf = 20u64;
+
+        // One shared stamp bound under 8 distinct sub-range keys (slab pattern).
+        let slab_stamp = empty_stamp();
+        {
+            let mut s = slab_stamp.sync.lock().unwrap();
+            s.record_write(ctx_peer, 17, WRITE_KINDS_COMPUTE_TRANSFER);
+            s.record_read(ctx_peer, 21);
+        }
+
+        // Two distinct stamps on disjoint sub-ranges of `split_buf`, read via whole-buffer key.
+        let split_stamp_a = empty_stamp();
+        let split_stamp_b = empty_stamp();
+        {
+            split_stamp_a
+                .sync
+                .lock()
+                .unwrap()
+                .record_write(ctx_peer, 9, UsageKindFlags::TRANSFER.bits());
+            split_stamp_b
+                .sync
+                .lock()
+                .unwrap()
+                .record_write(ctx_peer, 25, UsageKindFlags::COMPUTE.bits());
+            split_stamp_b.sync.lock().unwrap().record_foreign_read(ctx_local, 31);
+        }
+
+        let mut resource_stamps: ResourceKeyMap<Arc<ParcelStamp>> = ResourceKeyMap::default();
+        let mut registry: Vec<(ResourceKey, Arc<ParcelStamp>)> = Vec::new();
+        let mut net: ResourceKeyMap<NetAccess> = ResourceKeyMap::default();
+
+        for idx in 0..8u64 {
+            let key = ResourceKey::BufferRange {
+                parent: slab_buf,
+                offset: idx * 64,
+                len: 64,
+            };
+            resource_stamps.insert(key, Arc::clone(&slab_stamp));
+            registry.push((key, Arc::clone(&slab_stamp)));
+            let mut acc = NetAccess::default();
+            acc.absorb(
+                if idx % 2 == 0 {
+                    NodeAccess::Read
+                } else {
+                    NodeAccess::Write
+                },
+                UsageKindFlags::COMPUTE,
+                UsageKindFlags::COMPUTE,
+            );
+            net.insert(key, acc);
+        }
+
+        let range_a = ResourceKey::BufferRange {
+            parent: split_buf,
+            offset: 0,
+            len: 64,
+        };
+        let range_b = ResourceKey::BufferRange {
+            parent: split_buf,
+            offset: 64,
+            len: 64,
+        };
+        resource_stamps.insert(range_a, Arc::clone(&split_stamp_a));
+        resource_stamps.insert(range_b, Arc::clone(&split_stamp_b));
+        registry.push((range_a, Arc::clone(&split_stamp_a)));
+        registry.push((range_b, Arc::clone(&split_stamp_b)));
+
+        let mut whole_acc = NetAccess::default();
+        whole_acc.absorb(NodeAccess::ReadWrite, UsageKindFlags::COMPUTE, UsageKindFlags::COMPUTE);
+        net.insert(ResourceKey::Buffer(split_buf), whole_acc);
+
+        let folded = FoldedPartitionStamps::build(&net, &registry, &resource_stamps);
+        assert_eq!(folded.hazards.len(), 1, "8 slab ranges collapse to 1 folded hazard");
+        assert_eq!(folded.aliased_hazards.len(), 1, "2-stamp whole-buffer alias preserved");
+        assert_eq!(folded.updates.len(), 1, "8 slab ranges collapse to 1 stamp update");
+
+        let mut scratch_ref = CrossSubmitScratch::new();
+        let expected = scratch_ref.plan_precomputed(&net, &registry, ctx_local, false).clone();
+        let mut scratch_folded = CrossSubmitScratch::new();
+        let actual = scratch_folded.plan_folded(&folded, ctx_local, false).clone();
+        assert_eq!(actual, expected);
+
+        apply_folded_stamp_updates(&folded, ctx_local, 99);
+        let updated = slab_stamp.sync.lock().unwrap().clone();
+        assert_eq!(updated.last_write.get(ctx_local), Some(99));
+        assert_eq!(updated.last_reads.get(ctx_local), Some(99));
     }
 }
