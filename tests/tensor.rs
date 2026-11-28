@@ -1088,6 +1088,9 @@ fn bf16_matvec_promotes_inside_the_dot() {
     assert_eq!(got, vec![3.0, 8.0], "{got:?}");
 }
 
+/// What an output holds outside the view a product writes.
+const UNTOUCHED: f32 = 0.5;
+
 /// Small integers, so every BF16 product and sum below is exact.
 fn grid(rows: usize, cols: usize, salt: usize) -> Vec<f32> {
     (0..rows * cols)
@@ -1126,7 +1129,7 @@ fn bf16_matvec_reads_views_at_any_offset() {
         (0, 6, 0, 3),
         (5, 1, 4, 2),
     ] {
-        let out = Tensor::zeros(&device, TensorShape::vector(9), TensorDType::F32).unwrap();
+        let out = Tensor::from_f32(&device, TensorShape::vector(9), &[UNTOUCHED; 9]).unwrap();
         let mut scheme = Scheme::new(&ctx);
         let view = weight.view().narrow(0, first as u32, rows as u32).unwrap();
         let x = x_all.view().narrow(0, x_at as u32, k as u32).unwrap();
@@ -1135,7 +1138,7 @@ fn bf16_matvec_reads_views_at_any_offset() {
             .recorder(&mut scheme)
             .matmul_bf16_into("bf16", view, x, y)
             .unwrap();
-        let mut want = vec![0.0; 9];
+        let mut want = vec![UNTOUCHED; 9];
         want[y_at..y_at + rows].copy_from_slice(&host_matmul(
             &w[first * k..(first + rows) * k],
             &xs[x_at..x_at + k],
@@ -1170,7 +1173,7 @@ fn bf16_matmul_reads_views_at_any_offset() {
     let bs = grid(k + 2, n, 4);
     let b_all = Tensor::from_f32(&device, TensorShape::matrix((k + 2) as u32, n as u32), &bs).unwrap();
     let (first, rows, b_row, c_row) = (1usize, 3usize, 2usize, 1usize);
-    let out = Tensor::zeros(&device, TensorShape::matrix(5, n as u32), TensorDType::F32).unwrap();
+    let out = Tensor::from_f32(&device, TensorShape::matrix(5, n as u32), &vec![UNTOUCHED; 5 * n]).unwrap();
     let mut scheme = Scheme::new(&ctx);
     let view = weight.view().narrow(0, first as u32, rows as u32).unwrap();
     let b = b_all.view().narrow(0, b_row as u32, k as u32).unwrap();
@@ -1179,7 +1182,7 @@ fn bf16_matmul_reads_views_at_any_offset() {
         .recorder(&mut scheme)
         .matmul_bf16_into("bf16_gemm", view, b, c)
         .unwrap();
-    let mut want = vec![0.0; 5 * n];
+    let mut want = vec![UNTOUCHED; 5 * n];
     want[c_row * n..(c_row + rows) * n].copy_from_slice(&host_matmul(
         &w[first * k..(first + rows) * k],
         &bs[b_row * n..(b_row + k) * n],
@@ -1213,7 +1216,7 @@ fn bf16_indexed_matvec_reads_views_at_any_offset() {
     // The index view starts at element 1, and slot 1 reads its element 1: ids[2].
     let ids = Tensor::from_u32(&device, TensorShape::vector(4), &[7, 7, 2, 7]).unwrap();
     let ids_view = ids.view().narrow(0, 1, 3).unwrap();
-    let out = Tensor::zeros(&device, TensorShape::vector(6), TensorDType::F32).unwrap();
+    let out = Tensor::from_f32(&device, TensorShape::vector(6), &[UNTOUCHED; 6]).unwrap();
     let y = out.view().narrow(0, 2, rows as u32).unwrap();
     let mut scheme = Scheme::new(&ctx);
     kernels
@@ -1222,13 +1225,14 @@ fn bf16_indexed_matvec_reads_views_at_any_offset() {
         .unwrap();
     // View slab 2 is stored slab 3.
     let slab = &w[3 * rows * k..4 * rows * k];
-    let mut want = vec![0.0; 6];
+    let mut want = vec![UNTOUCHED; 6];
     want[2..2 + rows].copy_from_slice(&host_matmul(slab, &xs[3..3 + k], rows, k, 1));
     assert_eq!(read_f32(&mut scheme, out.buffer()), want);
 
     // An index past the view's three slabs reads zeros.
     ids.buffer().write(0, bytemuck::cast_slice(&[7u32, 7, 3, 7])).unwrap();
-    assert_eq!(read_f32(&mut scheme, out.buffer()), vec![0.0; 6]);
+    want[2..2 + rows].fill(0.0);
+    assert_eq!(read_f32(&mut scheme, out.buffer()), want);
 }
 
 #[test]
