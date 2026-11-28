@@ -32,62 +32,65 @@ pub struct ContextGpuTiming {
     pub completed_command_buffers: u64,
 }
 
+/// Maximum disjoint intervals retained for out-of-order completion callbacks before
+/// retiring the oldest interval into `settled_busy_ns`.
+const GPU_TIMING_REORDER_WINDOW: usize = 64;
+
+#[derive(Default)]
+struct GpuTimingState {
+    base_time_s: Option<f64>,
+    settled_busy_ns: u64,
+    /// Sorted, disjoint `[start_ns, end_ns)` intervals (`start < end`).
+    window: Vec<(u64, u64)>,
+    completed_cbs: u64,
+}
+
 #[derive(Default)]
 pub(crate) struct GpuTimingAccumulator {
-    base_time_bits: AtomicU64,
-    last_end_ns: AtomicU64,
-    busy_ns: AtomicU64,
-    completed_cbs: AtomicU64,
+    state: Mutex<GpuTimingState>,
 }
 
 impl GpuTimingAccumulator {
     #[allow(dead_code)]
     pub(crate) fn record_interval_secs(&self, start_s: f64, end_s: f64) {
+        let mut st = self.state.lock().unwrap();
+        st.completed_cbs = st.completed_cbs.saturating_add(1);
         if !(start_s.is_finite() && end_s.is_finite() && start_s > 0.0 && end_s > start_s) {
-            self.completed_cbs.fetch_add(1, Ordering::Release);
             return;
         }
-        let mut base_bits = self.base_time_bits.load(Ordering::Relaxed);
-        if base_bits == 0 {
-            let candidate = start_s.to_bits().max(1);
-            match self
-                .base_time_bits
-                .compare_exchange(0, candidate, Ordering::Relaxed, Ordering::Relaxed)
-            {
-                Ok(_) => base_bits = candidate,
-                Err(actual) => base_bits = actual,
-            }
-        }
-        let base_s = f64::from_bits(base_bits);
+        // Anchor one hour before the first observed timestamp so an earlier command
+        // buffer whose completion handler arrives slightly later still converts to a
+        // positive relative nanosecond offset well within f64's 53-bit integer range.
+        let base_s = *st.base_time_s.get_or_insert_with(|| (start_s - 3600.0).max(0.0));
         let rel_start_ns = ((start_s - base_s).max(0.0) * 1e9).round() as u64;
         let rel_end_ns = ((end_s - base_s).max(0.0) * 1e9).round() as u64;
-
-        let mut prev_end = self.last_end_ns.load(Ordering::Relaxed);
-        let added_ns = loop {
-            if rel_end_ns <= prev_end {
-                break 0;
-            }
-            let effective_start = rel_start_ns.max(prev_end);
-            match self
-                .last_end_ns
-                .compare_exchange_weak(prev_end, rel_end_ns, Ordering::Relaxed, Ordering::Relaxed)
-            {
-                Ok(_) => break rel_end_ns - effective_start,
-                Err(actual) => prev_end = actual,
-            }
-        };
-        if added_ns > 0 {
-            self.busy_ns.fetch_add(added_ns, Ordering::Relaxed);
+        if rel_end_ns <= rel_start_ns {
+            return;
         }
-        self.completed_cbs.fetch_add(1, Ordering::Release);
+
+        let mut merged_start = rel_start_ns;
+        let mut merged_end = rel_end_ns;
+        let first = st.window.partition_point(|&(_, end)| end < merged_start);
+        let mut last = first;
+        while last < st.window.len() && st.window[last].0 <= merged_end {
+            merged_start = merged_start.min(st.window[last].0);
+            merged_end = merged_end.max(st.window[last].1);
+            last += 1;
+        }
+        st.window
+            .splice(first..last, std::iter::once((merged_start, merged_end)));
+        while st.window.len() > GPU_TIMING_REORDER_WINDOW {
+            let (old_start, old_end) = st.window.remove(0);
+            st.settled_busy_ns = st.settled_busy_ns.saturating_add(old_end - old_start);
+        }
     }
 
     pub(crate) fn snapshot(&self) -> ContextGpuTiming {
-        let completed_command_buffers = self.completed_cbs.load(Ordering::Acquire);
-        let busy_ns = self.busy_ns.load(Ordering::Relaxed);
+        let st = self.state.lock().unwrap();
+        let window_ns: u64 = st.window.iter().map(|&(s, e)| e - s).sum();
         ContextGpuTiming {
-            busy_ns,
-            completed_command_buffers,
+            busy_ns: st.settled_busy_ns.saturating_add(window_ns),
+            completed_command_buffers: st.completed_cbs,
         }
     }
 }
@@ -870,5 +873,21 @@ mod tests {
         let snap = acc.snapshot();
         assert_eq!(snap.completed_command_buffers, 4);
         assert_eq!(snap.busy_ns, 4_500_000);
+    }
+
+    #[test]
+    fn gpu_timing_accumulator_handles_out_of_order_completions() {
+        let acc = super::GpuTimingAccumulator::default();
+        // Later CB's handler runs first on a concurrent completion queue: [500.010, 500.012] -> 2.0 ms
+        acc.record_interval_secs(500.010, 500.012);
+        // Earlier CBs arrive out of order: [500.002, 500.005] -> 3.0 ms, [500.004, 500.007] -> +2.0 ms
+        acc.record_interval_secs(500.004, 500.007);
+        acc.record_interval_secs(500.002, 500.005);
+        // Bridge interval merging [500.002, 500.007] and [500.010, 500.012] across [500.006, 500.011] -> total [500.002, 500.012] = 10.0 ms
+        acc.record_interval_secs(500.006, 500.011);
+
+        let snap = acc.snapshot();
+        assert_eq!(snap.completed_command_buffers, 4);
+        assert_eq!(snap.busy_ns, 10_000_000);
     }
 }

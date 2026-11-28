@@ -2,8 +2,8 @@
 
 use super::analysis;
 use super::cross_submit::{
-    apply_resource_sync_updates, apply_stamp_targets_legacy, net_access_for_waves, prepend_prologue,
-    CrossSubmitScratch, NetAccess, ResourceKey, ResourceKeyMap,
+    apply_folded_stamp_updates, apply_resource_sync_updates, apply_stamp_targets_legacy, net_access_for_waves,
+    prepend_prologue, CrossSubmitScratch, FoldedPartitionStamps, ResourceKey, ResourceKeyMap,
 };
 use super::ir::{CompiledSchedule, DispatchDim, GraphIR, NodeAccess, NodeKind, Wave};
 #[cfg(test)]
@@ -353,17 +353,14 @@ fn apply_partition_epoch_stamps(
     }
 }
 
-fn apply_partition_epoch_stamps_precomputed(
-    resource_stamps: &ResourceKeyMap<Arc<crate::parcel::ParcelStamp>>,
+fn apply_partition_epoch_stamps_folded(
     stamp_targets: &[Arc<crate::parcel::ParcelStamp>],
     ctx: crate::backend::ContextHandle,
-    net: &ResourceKeyMap<NetAccess>,
+    folded_stamps: &FoldedPartitionStamps,
     has_unkeyed_bindings: bool,
     tv: TimelineValue,
 ) {
-    if !net.is_empty() {
-        apply_resource_sync_updates(net, resource_stamps, ctx, tv);
-    }
+    apply_folded_stamp_updates(folded_stamps, ctx, tv);
     if !stamp_targets.is_empty() && has_unkeyed_bindings {
         apply_stamp_targets_legacy(stamp_targets, ctx, tv);
     }
@@ -1108,18 +1105,17 @@ fn cross_sync_for_stamps<'a>(
     Some(scratch.plan(ir, resource_stamps, submitting_ctx, waves, separate_graphics))
 }
 
-fn cross_sync_for_stamps_precomputed<'a>(
+fn cross_sync_for_folded_stamps<'a>(
     scratch: &'a mut CrossSubmitScratch,
     resource_stamps: &ResourceKeyMap<Arc<crate::parcel::ParcelStamp>>,
-    net: &ResourceKeyMap<NetAccess>,
-    registry: &[(ResourceKey, Arc<crate::parcel::ParcelStamp>)],
+    folded_stamps: &FoldedPartitionStamps,
     submitting_ctx: crate::backend::ContextHandle,
     separate_graphics: bool,
 ) -> Option<&'a SubmitSync> {
     if resource_stamps.is_empty() {
         return None;
     }
-    Some(scratch.plan_precomputed(net, registry, submitting_ctx, separate_graphics))
+    Some(scratch.plan_folded(folded_stamps, submitting_ctx, separate_graphics))
 }
 
 /// Outcome of partitioned IR submit: retention records vs resubmit hits.
@@ -1815,8 +1811,10 @@ fn submit_resolved_ir_partitions_replay(
         get_or_build_schedule(cache, ir, fp);
     }
 
-    let split = context.runtime().capabilities().compute_partition_split;
-    ensure_replay_static_plan(cache, ir, split, resource_stamps);
+    let caps = context.runtime().capabilities();
+    let split = caps.compute_partition_split;
+    let fuse_upload = caps.fuse_upload_with_compute_partitions;
+    ensure_replay_static_plan(cache, ir, split, fuse_upload, ir_clean, resource_stamps);
     let static_plan = Arc::clone(
         cache
             .as_ref()
@@ -1869,7 +1867,6 @@ fn submit_resolved_ir_partitions_replay(
     let ctx = context.backend_handle();
     let separate = session.separate_graphics_queue();
     let device_owner = session.device_queue_owner(ctx);
-    let fuse_upload = context.runtime().capabilities().fuse_upload_with_compute_partitions;
     let mut last_tv = context.gpu_progress();
     *partial_tv = last_tv;
     let mut result = PartitionSubmitResult::default();
@@ -1929,24 +1926,15 @@ fn submit_resolved_ir_partitions_replay(
                 continue;
             }
 
-            let upload_compute_merged = {
-                let schedule = &cache.as_ref().unwrap().schedule;
-                try_merge_upload_compute_range(ir, schedule, wave_ranges, part_idx, fuse_upload)
-            };
-            if let Some(merged_range) = upload_compute_merged {
-                let merged_waves = {
-                    let schedule = &cache.as_ref().unwrap().schedule;
-                    schedule.waves[merged_range.clone()].to_vec()
-                };
+            if let Some(ref merged_static) = static_plan.partitions[part_idx].merged_upload_compute {
                 let stamp_ctx = partition_stamp_context(separate, false, ctx, device_owner);
                 let base_sync = {
                     let _tz = crate::tracy_zone!("goldy.partition_loop.cross_sync");
-                    cross_sync_for_stamps(
+                    cross_sync_for_folded_stamps(
                         &mut cross_scratch,
                         resource_stamps,
-                        ir,
+                        &merged_static.folded_stamps,
                         stamp_ctx,
-                        &merged_waves,
                         separate,
                     )
                 };
@@ -1965,18 +1953,13 @@ fn submit_resolved_ir_partitions_replay(
                     let merged_fp = merged_compute_render_fp(partition_fps[part_idx], partition_fps[part_idx + 1]);
                     let slot_key = {
                         let _tz = crate::tracy_zone!("goldy.partition_loop.upload_compute_slot_key");
-                        let d0 = &static_plan.partitions[part_idx].deposit_ids;
-                        let d1 = &static_plan.partitions[part_idx + 1].deposit_ids;
-                        if d1.is_empty() {
-                            dynamic_partition_slot_key_precomputed(merged_fp, present_slots, &[], d0, &resolver)
-                        } else {
-                            let mut combined = Vec::with_capacity(d0.len() + d1.len());
-                            combined.extend_from_slice(d0);
-                            combined.extend_from_slice(d1);
-                            combined.sort_unstable();
-                            combined.dedup();
-                            dynamic_partition_slot_key_precomputed(merged_fp, present_slots, &[], &combined, &resolver)
-                        }
+                        dynamic_partition_slot_key_precomputed(
+                            merged_fp,
+                            present_slots,
+                            &[],
+                            &merged_static.combined_deposit_ids,
+                            &resolver,
+                        )
                     };
                     let already_retained = replay.partition_slot_keys[part_idx]
                         .as_ref()
@@ -1988,12 +1971,11 @@ fn submit_resolved_ir_partitions_replay(
                             result.resubmit_hits += 1;
                             replay.record_merged_last_tvs(part_idx, last_tv);
                             boundary.record(separate, false, last_tv);
-                            apply_partition_epoch_stamps(
-                                resource_stamps,
+                            apply_partition_epoch_stamps_folded(
                                 stamp_targets,
                                 stamp_ctx,
-                                ir,
-                                &merged_waves,
+                                &merged_static.folded_stamps,
+                                merged_static.has_unkeyed_bindings,
                                 last_tv,
                             );
                             consume_partition_deposits(
@@ -2010,7 +1992,8 @@ fn submit_resolved_ir_partitions_replay(
 
                     let graph_cmds = {
                         let _tz = crate::tracy_zone!("goldy.partition_loop.upload_compute_retain_emit");
-                        analysis::emit_graph_commands_for_waves(ir, &merged_waves, Some(&resolver))?
+                        let merged_waves = &cache.as_ref().unwrap().schedule.waves[merged_static.wave_range.clone()];
+                        analysis::emit_graph_commands_for_waves(ir, merged_waves, Some(&resolver))?
                     };
                     let _tz = crate::tracy_zone!("goldy.submit_partition.upload_compute_record");
                     ensure_partition_retired_before_rerecord(session, context, replay.partition_last_tv[part_idx])?;
@@ -2022,7 +2005,13 @@ fn submit_resolved_ir_partitions_replay(
                     replay.record_merged_last_tvs(part_idx, last_tv);
                     result.records += 1;
                     boundary.record(separate, false, last_tv);
-                    apply_partition_epoch_stamps(resource_stamps, stamp_targets, stamp_ctx, ir, &merged_waves, last_tv);
+                    apply_partition_epoch_stamps_folded(
+                        stamp_targets,
+                        stamp_ctx,
+                        &merged_static.folded_stamps,
+                        merged_static.has_unkeyed_bindings,
+                        last_tv,
+                    );
                     consume_partition_deposits(
                         &static_plan.partitions[part_idx].deposit_ids,
                         &mut deposit_claims,
@@ -2034,17 +2023,24 @@ fn submit_resolved_ir_partitions_replay(
                     continue;
                 }
 
+                let merged_waves = &cache.as_ref().unwrap().schedule.waves[merged_static.wave_range.clone()];
                 let cmds = {
                     let _tz = crate::tracy_zone!("goldy.partition_loop.upload_compute_emit");
-                    analysis::emit_waves_to_commands(ir, &merged_waves, Some(&resolver))?
+                    analysis::emit_waves_to_commands(ir, merged_waves, Some(&resolver))?
                 };
                 let _tz = crate::tracy_zone!("goldy.submit_partition.upload_compute_fused");
                 last_tv = backend_submit_standalone(session, ctx, &cmds, merged.as_ref())?;
                 replay.record_last_tv(part_idx, last_tv);
                 replay.record_last_tv(part_idx + 1, last_tv);
                 boundary.record(separate, false, last_tv);
-                apply_partition_epoch_stamps(resource_stamps, stamp_targets, stamp_ctx, ir, &merged_waves, last_tv);
-                consume_waves_deposits(ir, &merged_waves, &mut deposit_claims, last_tv);
+                apply_partition_epoch_stamps_folded(
+                    stamp_targets,
+                    stamp_ctx,
+                    &merged_static.folded_stamps,
+                    merged_static.has_unkeyed_bindings,
+                    last_tv,
+                );
+                consume_waves_deposits(ir, merged_waves, &mut deposit_claims, last_tv);
                 *partial_tv = last_tv;
                 *partial = result.clone();
                 part_idx += 2;
@@ -2115,11 +2111,10 @@ fn submit_resolved_ir_partitions_replay(
             let stamp_ctx = partition_stamp_context(separate, has_render, ctx, device_owner);
             let base_sync = {
                 let _tz = crate::tracy_zone!("goldy.partition_loop.cross_sync");
-                cross_sync_for_stamps_precomputed(
+                cross_sync_for_folded_stamps(
                     &mut cross_scratch,
                     resource_stamps,
-                    &static_partition.net_access,
-                    &static_partition.registry,
+                    &static_partition.folded_stamps,
                     stamp_ctx,
                     separate,
                 )
@@ -2141,7 +2136,13 @@ fn submit_resolved_ir_partitions_replay(
             {
                 last_tv = replay.partition_last_tv[part_idx].unwrap();
                 boundary.record(separate, has_render, last_tv);
-                apply_partition_epoch_stamps(resource_stamps, stamp_targets, stamp_ctx, ir, waves, last_tv);
+                apply_partition_epoch_stamps_folded(
+                    stamp_targets,
+                    stamp_ctx,
+                    &static_partition.folded_stamps,
+                    static_partition.has_unkeyed_bindings,
+                    last_tv,
+                );
                 consume_partition_deposits(&static_partition.deposit_ids, &mut deposit_claims, last_tv);
                 *partial_tv = last_tv;
                 *partial = result.clone();
@@ -2170,7 +2171,13 @@ fn submit_resolved_ir_partitions_replay(
                 last_tv = backend_submit_standalone(session, ctx, &cmds, merged.as_ref())?;
                 replay.record_last_tv(part_idx, last_tv);
                 boundary.record(separate, has_render, last_tv);
-                apply_partition_epoch_stamps(resource_stamps, stamp_targets, stamp_ctx, ir, waves, last_tv);
+                apply_partition_epoch_stamps_folded(
+                    stamp_targets,
+                    stamp_ctx,
+                    &static_partition.folded_stamps,
+                    static_partition.has_unkeyed_bindings,
+                    last_tv,
+                );
                 consume_partition_deposits(&static_partition.deposit_ids, &mut deposit_claims, last_tv);
                 if has_present {
                     result.note_present_bindings(present_bindings, last_tv);
@@ -2208,7 +2215,13 @@ fn submit_resolved_ir_partitions_replay(
                     last_tv = backend_submit_standalone(session, ctx, &cmds, merged.as_ref())?;
                     replay.record_last_tv(part_idx, last_tv);
                     boundary.record(separate, has_render, last_tv);
-                    apply_partition_epoch_stamps(resource_stamps, stamp_targets, stamp_ctx, ir, waves, last_tv);
+                    apply_partition_epoch_stamps_folded(
+                        stamp_targets,
+                        stamp_ctx,
+                        &static_partition.folded_stamps,
+                        static_partition.has_unkeyed_bindings,
+                        last_tv,
+                    );
                     consume_partition_deposits(&static_partition.deposit_ids, &mut deposit_claims, last_tv);
                     result.note_present_bindings(present_bindings, last_tv);
                     *partial_tv = last_tv;
@@ -2240,11 +2253,10 @@ fn submit_resolved_ir_partitions_replay(
                         result.resubmit_hits += 1;
                         replay.record_last_tv(part_idx, last_tv);
                         boundary.record(separate, has_render, last_tv);
-                        apply_partition_epoch_stamps_precomputed(
-                            resource_stamps,
+                        apply_partition_epoch_stamps_folded(
                             stamp_targets,
                             stamp_ctx,
-                            &static_partition.net_access,
+                            &static_partition.folded_stamps,
                             static_partition.has_unkeyed_bindings,
                             last_tv,
                         );
@@ -2280,11 +2292,10 @@ fn submit_resolved_ir_partitions_replay(
                 replay.record_last_tv(part_idx, last_tv);
                 result.records += 1;
                 boundary.record(separate, has_render, last_tv);
-                apply_partition_epoch_stamps_precomputed(
-                    resource_stamps,
+                apply_partition_epoch_stamps_folded(
                     stamp_targets,
                     stamp_ctx,
-                    &static_partition.net_access,
+                    &static_partition.folded_stamps,
                     static_partition.has_unkeyed_bindings,
                     last_tv,
                 );
@@ -2307,11 +2318,10 @@ fn submit_resolved_ir_partitions_replay(
                     result.resubmit_hits += 1;
                     replay.record_last_tv(part_idx, last_tv);
                     boundary.record(separate, has_render, last_tv);
-                    apply_partition_epoch_stamps_precomputed(
-                        resource_stamps,
+                    apply_partition_epoch_stamps_folded(
                         stamp_targets,
                         stamp_ctx,
-                        &static_partition.net_access,
+                        &static_partition.folded_stamps,
                         static_partition.has_unkeyed_bindings,
                         last_tv,
                     );
@@ -2334,11 +2344,10 @@ fn submit_resolved_ir_partitions_replay(
             replay.record_last_tv(part_idx, last_tv);
             result.records += 1;
             boundary.record(separate, has_render, last_tv);
-            apply_partition_epoch_stamps_precomputed(
-                resource_stamps,
+            apply_partition_epoch_stamps_folded(
                 stamp_targets,
                 stamp_ctx,
-                &static_partition.net_access,
+                &static_partition.folded_stamps,
                 static_partition.has_unkeyed_bindings,
                 last_tv,
             );
@@ -2553,11 +2562,15 @@ pub(crate) struct CompiledCacheEntry {
     replay_static: Option<Arc<ReplayStaticPlan>>,
 }
 
+struct ReplayStaticMergedUploadCompute {
+    wave_range: std::ops::Range<usize>,
+    folded_stamps: FoldedPartitionStamps,
+    has_unkeyed_bindings: bool,
+    combined_deposit_ids: Vec<u32>,
+}
+
 struct ReplayStaticPartition {
-    net_access: Arc<ResourceKeyMap<NetAccess>>,
-    /// The stamps whose ledger cross-submit sync for `net_access` reads: each key in
-    /// it or aliasing one in it.
-    registry: Vec<(ResourceKey, Arc<crate::parcel::ParcelStamp>)>,
+    folded_stamps: FoldedPartitionStamps,
     has_unkeyed_bindings: bool,
     can_retain: bool,
     has_render: bool,
@@ -2566,9 +2579,12 @@ struct ReplayStaticPartition {
     deposit_ids: Vec<u32>,
     has_upload_slots: bool,
     is_accel_build: bool,
+    merged_upload_compute: Option<ReplayStaticMergedUploadCompute>,
 }
 
 struct ReplayStaticPlan {
+    stamp_count: usize,
+    fuse_upload: bool,
     wave_ranges: Vec<std::ops::Range<usize>>,
     partitions: Vec<ReplayStaticPartition>,
 }
@@ -2577,33 +2593,71 @@ fn ensure_replay_static_plan(
     cache: &mut Option<CompiledCacheEntry>,
     ir: &GraphIR,
     split: crate::runtime::ComputePartitionSplit,
+    fuse_upload: bool,
+    ir_clean: bool,
     resource_stamps: &ResourceKeyMap<Arc<crate::parcel::ParcelStamp>>,
 ) {
-    if cache.as_ref().is_some_and(|entry| entry.replay_static.is_some()) {
+    if ir_clean
+        && cache.as_ref().is_some_and(|entry| {
+            entry
+                .replay_static
+                .as_ref()
+                .is_some_and(|plan| plan.stamp_count == resource_stamps.len() && plan.fuse_upload == fuse_upload)
+        })
+    {
         return;
     }
     let schedule = &cache.as_ref().expect("schedule cache").schedule;
     let wave_ranges = analysis::partition_wave_ranges(ir, schedule, split);
-    let registry = super::cross_submit::resource_stamps_from_ir(ir, resource_stamps);
+    let all_registry = super::cross_submit::resource_stamps_from_ir(ir, resource_stamps);
+    let filter_registry =
+        |net: &ResourceKeyMap<super::cross_submit::NetAccess>| -> Vec<(ResourceKey, Arc<crate::parcel::ParcelStamp>)> {
+            all_registry
+                .iter()
+                .filter(|(key, _)| {
+                    net.contains_key(key)
+                        || net
+                            .keys()
+                            .any(|net_key| super::cross_submit::resource_keys_alias(*key, *net_key))
+                })
+                .cloned()
+                .collect()
+        };
     let partitions = wave_ranges
         .iter()
-        .map(|range| {
+        .enumerate()
+        .map(|(part_idx, range)| {
             let waves = &schedule.waves[range.clone()];
             let deposit_ids = analysis::partition_deposit_ids(ir, waves);
             let net_access = net_access_for_waves(ir, waves);
-            let registry = registry
-                .iter()
-                .filter(|(key, _)| {
-                    net_access.contains_key(key)
-                        || net_access
-                            .keys()
-                            .any(|net| super::cross_submit::resource_keys_alias(*key, *net))
-                })
-                .cloned()
-                .collect();
+            let registry = filter_registry(&net_access);
+            let folded_stamps = FoldedPartitionStamps::build(&net_access, &registry, resource_stamps);
+            let merged_upload_compute =
+                try_merge_upload_compute_range(ir, schedule, &wave_ranges, part_idx, fuse_upload).map(|merged_range| {
+                    let merged_waves = &schedule.waves[merged_range.clone()];
+                    let merged_net = net_access_for_waves(ir, merged_waves);
+                    let merged_reg = filter_registry(&merged_net);
+                    let merged_folded = FoldedPartitionStamps::build(&merged_net, &merged_reg, resource_stamps);
+                    let d1 = analysis::partition_deposit_ids(ir, &schedule.waves[wave_ranges[part_idx + 1].clone()]);
+                    let combined_deposit_ids = if d1.is_empty() {
+                        deposit_ids.clone()
+                    } else {
+                        let mut combined = Vec::with_capacity(deposit_ids.len() + d1.len());
+                        combined.extend_from_slice(&deposit_ids);
+                        combined.extend_from_slice(&d1);
+                        combined.sort_unstable();
+                        combined.dedup();
+                        combined
+                    };
+                    ReplayStaticMergedUploadCompute {
+                        wave_range: merged_range,
+                        folded_stamps: merged_folded,
+                        has_unkeyed_bindings: partition_has_unkeyed_bindings(ir, merged_waves),
+                        combined_deposit_ids,
+                    }
+                });
             ReplayStaticPartition {
-                net_access: Arc::new(net_access),
-                registry,
+                folded_stamps,
                 has_unkeyed_bindings: partition_has_unkeyed_bindings(ir, waves),
                 can_retain: partition_waves_can_retain(ir, waves),
                 has_render: partition_waves_have_render(ir, waves),
@@ -2612,10 +2666,13 @@ fn ensure_replay_static_plan(
                 has_upload_slots: !deposit_ids.is_empty(),
                 deposit_ids,
                 is_accel_build: analysis::partition_waves_are_accel_build(ir, waves),
+                merged_upload_compute,
             }
         })
         .collect();
     cache.as_mut().expect("schedule cache").replay_static = Some(Arc::new(ReplayStaticPlan {
+        stamp_count: resource_stamps.len(),
+        fuse_upload,
         wave_ranges,
         partitions,
     }));
