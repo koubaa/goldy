@@ -2642,9 +2642,23 @@ impl Scheme {
     ///
     /// Submits never wait for these compiles, so a short run measures the recorded
     /// dispatches. A benchmark that wants the steady state keeps submitting until this
-    /// returns `false`.
+    /// returns `false`, calling [`Self::wait_for_compiles`] between submits rather than
+    /// polling.
     pub fn compiles_pending(&self) -> bool {
         self.specialization.has_pending() || self.fusion.is_compiling()
+    }
+
+    /// Block until every background compile this scheme has started has finished,
+    /// including fused kernels a sibling scheme on the same runtime is compiling for it.
+    ///
+    /// Returns at once when nothing is compiling. A finished compile is swapped in by a
+    /// later submit, and swapping one in can start another, so
+    /// [`Self::compiles_pending`] can still be `true` afterwards. Submitting, then waiting
+    /// here while compiles are pending, reaches the steady state in a number of submits
+    /// that does not depend on how long the compiles take.
+    pub fn wait_for_compiles(&mut self) {
+        self.fusion.wait_for_compiles();
+        self.specialization.wait_for_compiles();
     }
 
     /// Turn automatic fusion on or off for this scheme, whatever `GOLDY_FUSION` says.
@@ -10114,8 +10128,7 @@ mod fusion_plan_tests {
     /// Submit once and let any fused compile the submit started finish.
     fn frame(scheme: &mut Scheme) {
         scheme.submit().unwrap();
-        scheme.wait_for_fusion_compiles();
-        scheme.wait_for_specialization_compiles();
+        scheme.wait_for_compiles();
     }
 
     fn frames(scheme: &mut Scheme, n: u32) {
@@ -10415,6 +10428,50 @@ mod fusion_plan_tests {
         frames(&mut scheme, 3);
         assert!(!scheme.compiles_pending());
         assert_eq!(scheme.replay_stats().records, records, "settled submits only replay");
+    }
+
+    #[test]
+    fn waiting_for_compiles_settles_in_the_same_number_of_submits() {
+        let _pins = pins(true);
+        let settle = || {
+            let device = mock_runtime();
+            let k = kernels(&device);
+            let p = parcels(&device, 3);
+            let ctx = device.create_context().unwrap();
+            let mut scheme = fusing(&ctx);
+            let (a, b) = record_chain(&mut scheme, &k, &p);
+            let mut submits = 0;
+            loop {
+                scheme.submit().unwrap();
+                submits += 1;
+                if !scheme.compiles_pending() {
+                    break;
+                }
+                scheme.wait_for_compiles();
+                assert!(submits < 64, "background compiles never settled");
+            }
+            assert_eq!(statuses(&scheme), vec![FusionRegionStatus::Promoted]);
+            assert!(scheme.node_is_specialized(a) && scheme.node_is_specialized(b));
+            submits
+        };
+        let first = settle();
+        for _ in 0..4 {
+            assert_eq!(settle(), first, "settling depended on compile timing");
+        }
+    }
+
+    #[test]
+    fn waiting_for_compiles_with_nothing_compiling_returns() {
+        let _pins = pins(true);
+        let device = mock_runtime();
+        let k = kernels(&device);
+        let p = parcels(&device, 3);
+        let ctx = device.create_context().unwrap();
+        let mut scheme = fusing(&ctx);
+        scheme.wait_for_compiles();
+        record_chain(&mut scheme, &k, &p);
+        scheme.wait_for_compiles();
+        assert!(!scheme.compiles_pending());
     }
 
     #[test]

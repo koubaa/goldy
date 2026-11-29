@@ -126,7 +126,7 @@ fn settle_fusion(scheme: &mut Scheme) {
             "fusion did not settle: {:?}",
             scheme.fusion_report()
         );
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        scheme.wait_for_compiles();
     }
 }
 

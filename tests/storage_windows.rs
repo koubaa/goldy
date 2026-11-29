@@ -51,7 +51,7 @@ fn settle_fusion(scheme: &mut Scheme) {
             return;
         }
         assert!(std::time::Instant::now() < deadline, "fusion did not settle");
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        scheme.wait_for_compiles();
     }
 }
 

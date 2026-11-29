@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`Scheme::wait_for_compiles`** — blocks until every background specialization and
+  fusion compile the scheme has started has finished, including fused kernels a sibling
+  scheme on the same runtime is compiling. Submitting, then waiting while
+  `Scheme::compiles_pending` is true, reaches the steady state in a number of submits
+  that does not depend on how long compiles take, without polling or sleeping.
+
 - **Buffers past one storage binding** — `RuntimeCapabilities::storage_binding_range`
   reports how many bytes one storage binding addresses (Vulkan `maxStorageBufferRange`,
   128 MiB on lavapipe; unbounded elsewhere), and `Runtime::storage_binding_range` the
