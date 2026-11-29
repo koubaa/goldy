@@ -1877,6 +1877,11 @@ fn submit_graph_with_slots(
     result
 }
 
+fn stall_trace_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("GOLDY_STALL_TRACE").is_some())
+}
+
 fn submit_graph_inner(
     state: &mut MetalState,
     ctx: ContextHandle,
@@ -1887,6 +1892,8 @@ fn submit_graph_inner(
     sync: Option<&SubmitSync>,
 ) -> Result<TimelineValue> {
     let _tz = tracy_zone!("mtl.submit_graph");
+    let trace = stall_trace_enabled();
+    let t_start = std::time::Instant::now();
     use super::super::GraphCommand;
 
     if state.device_lost.load(Ordering::Relaxed) {
@@ -1934,6 +1941,7 @@ fn submit_graph_inner(
     };
     let mut using_persistent_row = existing_persistent_row.is_some();
     let mut allocated_persistent_row = None;
+    let t_prologue = std::time::Instant::now();
     let mut prologue_row = if let Some(row) = existing_persistent_row {
         Some(row)
     } else if let Some(ref data) = staging_data {
@@ -1963,7 +1971,9 @@ fn submit_graph_inner(
     } else {
         None
     };
+    let prologue_ms = t_prologue.elapsed().as_secs_f64() * 1000.0;
 
+    let t_new_cb = std::time::Instant::now();
     let (_capture_session, owned_command_buffer) = {
         let ld = state.devices.get(&device_handle).context("Invalid device handle")?;
         let capture_session = super::metal_capture::CaptureSession::start(ld.command_queue.as_ref());
@@ -1973,6 +1983,7 @@ fn submit_graph_inner(
         }
         (capture_session, cb)
     };
+    let new_cb_ms = t_new_cb.elapsed().as_secs_f64() * 1000.0;
     let command_buffer_ref = owned_command_buffer.as_ref();
     encode_wait_for_epochs(state, command_buffer_ref, sync)?;
 
@@ -1990,7 +2001,9 @@ fn submit_graph_inner(
         })
         .collect();
 
+    let t_stage = std::time::Instant::now();
     let (belt_slices, texture_scratches, gpu_idle) = stage_uploads(state, ctx, device_handle, &all_compute_cmds)?;
+    let stage_ms = t_stage.elapsed().as_secs_f64() * 1000.0;
 
     // Walk GraphCommands, collecting contiguous compute batches and recording
     // render passes inline. Encoder transitions within a single command buffer
@@ -1998,6 +2011,7 @@ fn submit_graph_inner(
     //
     // belt_idx and tex_idx advance across all compute-batch calls to
     // record_commands_to_buffer so they consume the single pre-pass result.
+    let t_record = std::time::Instant::now();
     let mut accel_uploads = {
         let ld = state.devices.get(&device_handle).context("Invalid device handle")?;
         let residency = resolve_context_residency(state, ctx, ld);
@@ -2094,6 +2108,7 @@ fn submit_graph_inner(
         }
         accel_uploads
     };
+    let record_ms = t_record.elapsed().as_secs_f64() * 1000.0;
 
     // Signal timeline and commit — same pattern as `submit`.
     let ld = state
@@ -2112,6 +2127,7 @@ fn submit_graph_inner(
         .unwrap()
         .record_slot_usage(ctx, signal_value, used_slots.iter().copied());
     let host_sidecar = resolve_host_sidecar(state, sync)?;
+    let t_commit = std::time::Instant::now();
     super::pending_submit::enqueue_metal_commit(
         &ld,
         owned_command_buffer,
@@ -2124,7 +2140,9 @@ fn submit_graph_inner(
         false,
         None,
     )?;
+    let commit_ms = t_commit.elapsed().as_secs_f64() * 1000.0;
 
+    let t_post = std::time::Instant::now();
     // Post-submit: tag in-flight staging resources with the timeline signal value.
     if let Some(sc_arc) = state.contexts.get(&ctx) {
         let mut sc = sc_arc.lock().unwrap();
@@ -2213,6 +2231,17 @@ fn submit_graph_inner(
                     .pin_retained_slots(used_slots.iter().copied());
             }
         }
+    }
+
+    if trace {
+        let post_ms = t_post.elapsed().as_secs_f64() * 1000.0;
+        let total_ms = t_start.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "[STALL_TRACE] submit_graph ctx={ctx:?} sig={signal_value} retain={retain_key:?} \
+             persistent_row={allocated_persistent_row:?} prologue_row={prologue_row:?} \
+             total={total_ms:.2}ms (prologue={prologue_ms:.2} new_cb={new_cb_ms:.2} \
+             stage={stage_ms:.2} record={record_ms:.2} commit={commit_ms:.2} post={post_ms:.2})"
+        );
     }
 
     Ok(signal_value)

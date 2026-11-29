@@ -288,6 +288,48 @@ jobs:
             --test scheme_compute_integration \
             --test scheme_screenshot_tests
 
+  # TEMPORARY diagnostic for Metal sub2 stall (reverted immediately after).
+  metal-stall-diag:
+    name: Metal stall diagnostic (temporary)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Download Slang compiler
+        run: |
+          cd slang
+          chmod +x download.sh
+          ./download.sh
+          SLANG_DIR="$(pwd)/bin/macos-aarch64"
+          echo "GOLDY_SLANG_PATH=$SLANG_DIR/libslang.dylib" >> $GITHUB_ENV
+          echo "SLANG_LIB_DIR=$SLANG_DIR" >> $GITHUB_ENV
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: metal
+          cache-bin: false
+      - name: Trace scheme_deposit_new_slot_key across validation modes
+        env:
+          GOLDY_SLANG_PATH: ${{ env.GOLDY_SLANG_PATH }}
+          DYLD_LIBRARY_PATH: ${{ env.SLANG_LIB_DIR }}
+          GOLDY_STALL_TRACE: "1"
+          GOLDY_MATMUL: fallback
+        run: |
+          cargo test --test scheme_compute_integration --no-run
+          for mode in "1 1" "1 0" "0 1" "0 0"; do
+            set -- $mode
+            echo "================ MTL_DEBUG_LAYER=$1 MTL_SHADER_VALIDATION=$2 ================"
+            for iter in 1 2 3; do
+              echo "--- iter $iter ---"
+              MTL_DEBUG_LAYER=$1 MTL_SHADER_VALIDATION=$2 \
+                cargo test --test scheme_compute_integration scheme_deposit_new_slot_key_does_not_stall_on_inflight_submission -- --exact --nocapture || echo "FAILED (mode=$1/$2 iter=$iter)"
+            done
+          done
+          echo "================ FULL BINARY (1/1) ================"
+          MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 \
+            cargo test --test scheme_compute_integration || echo "FULL BINARY FAILED"
+
   # Intel macOS (paravirtual GPU). The probe records whether Shared / Managed /
   # Private MTLHeaps are accepted. A nil heap or a missing Argument Buffers
   # Tier 2 means this VM cannot run Goldy, so those outcomes are logged and the
