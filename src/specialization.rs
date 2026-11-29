@@ -27,7 +27,7 @@ use crate::slang::virtual_main::scalar_specialization_macro;
 use crate::task_graph::{GraphIR, NodeKind};
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap, HashMap, VecDeque};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Thresholds the predictor runs on.
@@ -126,9 +126,11 @@ pub(crate) struct SpecializationEvents {
 
 /// Variants a scheme has compiled, most recently used at the back.
 ///
-/// Shared with compile workers so a compile that finished after its site lost interest
-/// (cancelled, or the scheme moved on) still lands here instead of being thrown away.
-/// Holding a variant here does not promote it; a site promotes it only once its slots prove out.
+/// Only the scheme files variants here, as its sites collect them, so what the cache holds
+/// follows the submits and not the order compile workers finish in. A compile that finished
+/// after every site lost interest (cancelled, or the scheme moved on) still lands here instead
+/// of being thrown away. Holding a variant here does not promote it; a site promotes it only
+/// once its slots prove out.
 struct VariantCache {
     entries: VecDeque<VariantEntry>,
     capacity: usize,
@@ -170,14 +172,26 @@ struct CompileJob {
     /// Sites holding a [`WarmJob`] on this compile. The worker skips the compile when none
     /// are left by the time it starts.
     holders: AtomicUsize,
-    /// `None` while running; `Some(Ok)` once the variant is in the cache.
-    outcome: Mutex<Option<Result<(), String>>>,
+    /// `None` while running, then the compiled variant. Sites take it from here rather than
+    /// from the cache, which may have evicted it by the time they look.
+    outcome: Mutex<Option<Result<Arc<ComputePipeline>, String>>>,
+    /// Whether the variant has been filed in the scheme's cache.
+    filed: AtomicBool,
 }
 
 /// A site's hold on a [`CompileJob`].
 struct WarmJob {
     baked: BakedSlots,
     job: Arc<CompileJob>,
+}
+
+impl CompileJob {
+    /// File the compiled variant in `variants`, once.
+    fn file(&self, variants: &mut VariantCache, pipeline: &Arc<ComputePipeline>) {
+        if !self.filed.swap(true, Ordering::AcqRel) {
+            variants.insert(self.key, self.baked.clone(), Arc::clone(pipeline));
+        }
+    }
 }
 
 impl WarmJob {
@@ -192,15 +206,15 @@ impl WarmJob {
         })
     }
 
-    fn poll(&self) -> Option<Result<(), String>> {
+    fn poll(&self) -> Option<Result<Arc<ComputePipeline>, String>> {
         self.job.outcome.lock().unwrap().clone()
     }
 }
 
 impl Drop for WarmJob {
     fn drop(&mut self) {
-        // The worker keeps its own reference and still files a compile that already started
-        // in the shared cache.
+        // The scheme keeps its own reference and still files a compile that already started
+        // in its cache.
         self.job.holders.fetch_sub(1, Ordering::AcqRel);
     }
 }
@@ -408,7 +422,7 @@ pub(crate) struct SchemePredictor {
     policy: SpecializationPolicy,
     /// Keyed by node index in the scheme IR (nodes are append-only).
     sites: HashMap<u32, SitePredictor>,
-    variants: Arc<Mutex<VariantCache>>,
+    variants: VariantCache,
     /// Variants unbound from a node in recent submits. A demoted variant's last command
     /// list may still be executing; the pipeline is held here across two further submits
     /// before its `Arc` is released (the cache usually still holds it after that anyway).
@@ -416,9 +430,10 @@ pub(crate) struct SchemePredictor {
     /// `GpuBackend::compute_pipeline_layout_follows_signature`, queried once.
     backend_supported: Option<bool>,
     events: SpecializationEvents,
-    /// Compiles started by this scheme's sites. A site warming a variant that is already
-    /// compiling joins that compile instead of starting its own.
-    inflight: Vec<std::sync::Weak<CompileJob>>,
+    /// Compiles started by this scheme's sites, until every site has let go and the result
+    /// is filed. A site warming a variant that a held compile produces joins that compile,
+    /// finished or not, instead of starting its own.
+    inflight: Vec<Arc<CompileJob>>,
     /// Every compile thread this scheme started that may still be running, whether or
     /// not a site still holds its job.
     workers: Vec<std::thread::JoinHandle<()>>,
@@ -450,10 +465,10 @@ impl SchemePredictor {
         Self {
             policy,
             sites: HashMap::new(),
-            variants: Arc::new(Mutex::new(VariantCache {
+            variants: VariantCache {
                 entries: VecDeque::new(),
                 capacity: policy.max_cached_variants,
-            })),
+            },
             retiring: VecDeque::from(vec![Vec::new(), Vec::new()]),
             backend_supported: None,
             events: SpecializationEvents::default(),
@@ -660,8 +675,20 @@ impl SchemePredictor {
         let _tz = crate::tracy_zone!("specialization.step");
         let policy = self.policy;
         let mut rebound = false;
-        self.inflight
-            .retain(|j| j.upgrade().is_some_and(|j| j.holders.load(Ordering::Acquire) > 0));
+        let variants = &mut self.variants;
+        self.inflight.retain(|job| {
+            if job.holders.load(Ordering::Acquire) > 0 {
+                return true;
+            }
+            match &*job.outcome.lock().unwrap() {
+                None => true,
+                Some(Ok(pipeline)) => {
+                    job.file(variants, pipeline);
+                    false
+                }
+                Some(Err(_)) => false,
+            }
+        });
         self.workers.retain(|w| !w.is_finished());
         for node in std::mem::take(&mut self.awake) {
             let Some(site) = self.sites.get_mut(&node) else {
@@ -682,7 +709,7 @@ impl SchemePredictor {
                 site,
                 user_slots,
                 device,
-                &self.variants,
+                &mut self.variants,
                 &mut self.retiring,
                 &mut self.inflight,
                 &mut self.workers,
@@ -722,7 +749,7 @@ impl SchemePredictor {
 
     #[cfg(test)]
     pub(crate) fn cached_variants(&self) -> usize {
-        self.variants.lock().unwrap().len()
+        self.variants.len()
     }
 
     /// Per slot of `node`: submits it has held its word, or `None` for a slot never changed.
@@ -803,9 +830,9 @@ impl SchemePredictor {
         site: &mut SitePredictor,
         slots: &[u32],
         device: &Runtime,
-        variants: &Arc<Mutex<VariantCache>>,
+        variants: &mut VariantCache,
         retiring: &mut VecDeque<Vec<Arc<ComputePipeline>>>,
-        inflight: &mut Vec<std::sync::Weak<CompileJob>>,
+        inflight: &mut Vec<Arc<CompileJob>>,
         workers: &mut Vec<std::thread::JoinHandle<()>>,
         events: &mut SpecializationEvents,
         policy: &SpecializationPolicy,
@@ -852,20 +879,12 @@ impl SchemePredictor {
         if let Some(outcome) = site.job.as_ref().and_then(WarmJob::poll) {
             let job = site.job.take().expect("checked");
             match outcome {
-                Ok(()) => {
-                    let pipeline = variants.lock().unwrap().get(site.variant_key(), &job.baked);
-                    match pipeline {
-                        Some(pipeline) => {
-                            site.ready = Some(Candidate {
-                                baked: job.baked.clone(),
-                                pipeline,
-                            })
-                        }
-                        // Evicted between insert and poll (cache smaller than the working set).
-                        None => {
-                            tracing::debug!(node, label = %site.label, "specialization: variant evicted before use")
-                        }
-                    }
+                Ok(pipeline) => {
+                    job.job.file(variants, &pipeline);
+                    site.ready = Some(Candidate {
+                        baked: job.baked.clone(),
+                        pipeline,
+                    });
                 }
                 Err(err) => {
                     site.failures += 1;
@@ -919,7 +938,7 @@ impl SchemePredictor {
             let target = site.bake_target(now);
             let already = site.promoted.as_ref().map(|c| c.baked.as_slice()).unwrap_or(&[]);
             if !target.is_empty() && target != already {
-                let cached = variants.lock().unwrap().get(site.variant_key(), &target);
+                let cached = variants.get(site.variant_key(), &target);
                 match cached {
                     Some(pipeline) => {
                         site.ready = Some(Candidate {
@@ -929,17 +948,18 @@ impl SchemePredictor {
                     }
                     None => {
                         let key = site.variant_key();
+                        // Joining whether or not the compile has finished keeps the site's path
+                        // independent of compile timing.
                         let joined = inflight
                             .iter()
-                            .filter_map(std::sync::Weak::upgrade)
-                            .find(|j| j.key == key && j.baked == target && j.outcome.lock().unwrap().is_none())
-                            .and_then(|j| WarmJob::attach(&j));
+                            .find(|j| j.key == key && j.baked == target)
+                            .and_then(WarmJob::attach);
                         let (job, action) = match joined {
                             Some(job) => (job, "specialization: joining in-flight compile"),
                             None => {
                                 events.warms += 1;
-                                let job = spawn_compile(device, site, target, variants, workers);
-                                inflight.push(Arc::downgrade(&job.job));
+                                let job = spawn_compile(device, site, target, workers);
+                                inflight.push(Arc::clone(&job.job));
                                 (job, "specialization: warming")
                             }
                         };
@@ -959,12 +979,11 @@ impl SchemePredictor {
     }
 }
 
-/// Compile `baked` for `site` on a worker thread; the result lands in `variants`.
+/// Compile `baked` for `site` on a worker thread; the result lands in the job's outcome.
 fn spawn_compile(
     device: &Runtime,
     site: &SitePredictor,
     baked: BakedSlots,
-    variants: &Arc<Mutex<VariantCache>>,
     workers: &mut Vec<std::thread::JoinHandle<()>>,
 ) -> WarmJob {
     let job = Arc::new(CompileJob {
@@ -972,13 +991,13 @@ fn spawn_compile(
         baked: baked.clone(),
         holders: AtomicUsize::new(1),
         outcome: Mutex::new(None),
+        filed: AtomicBool::new(false),
     });
 
     let device = device.clone();
     let provenance = Arc::clone(&site.provenance);
     let entry = site.entry.clone();
     let label = site.label.clone();
-    let variants = Arc::clone(variants);
     let worker_job = Arc::clone(&job);
 
     let thread = std::thread::Builder::new()
@@ -986,19 +1005,13 @@ fn spawn_compile(
         .spawn(move || {
             let job = worker_job;
             let result = compile_variant(&device, &provenance, &entry, &label, &job.baked, &job.holders);
-            let filed = match result {
-                Ok(Some(pipeline)) => {
-                    variants
-                        .lock()
-                        .unwrap()
-                        .insert(job.key, job.baked.clone(), Arc::new(pipeline));
-                    Ok(())
-                }
-                // Abandoned before it did any work: nothing to report, nothing to cache.
-                Ok(None) => return,
+            let outcome = match result {
+                Ok(Some(pipeline)) => Ok(Arc::new(pipeline)),
+                // Abandoned before it did any work: nobody polls it, nothing to cache.
+                Ok(None) => Err("abandoned before it started".into()),
                 Err(err) => Err(err),
             };
-            *job.outcome.lock().unwrap() = Some(filed);
+            *job.outcome.lock().unwrap() = Some(outcome);
         });
 
     match thread {
@@ -1147,20 +1160,23 @@ mod tests {
             &[],
             &policy,
         );
-        let variants = Arc::new(Mutex::new(VariantCache {
+        let mut variants = VariantCache {
             entries: VecDeque::new(),
             capacity: 4,
-        }));
+        };
         let mut workers = Vec::new();
-        let first = spawn_compile(&dev, &site, vec![(0, 7)], &variants, &mut workers);
+        let first = spawn_compile(&dev, &site, vec![(0, 7)], &mut workers);
         let second = WarmJob::attach(&first.job).expect("first still holds the compile");
         assert!(Arc::ptr_eq(&first.job, &second.job));
         assert_eq!(first.job.holders.load(Ordering::Acquire), 2);
         drop(first);
         assert_eq!(second.job.holders.load(Ordering::Acquire), 1);
         workers.pop().expect("worker spawned").join().unwrap();
-        assert_eq!(second.poll(), Some(Ok(())));
-        assert_eq!(variants.lock().unwrap().len(), 1);
+        let pipeline = second.poll().expect("compile finished").expect("compile succeeded");
+        assert_eq!(variants.len(), 0, "the scheme files variants, not the worker");
+        second.job.file(&mut variants, &pipeline);
+        second.job.file(&mut variants, &pipeline);
+        assert_eq!(variants.len(), 1);
         let job = Arc::clone(&second.job);
         drop(second);
         assert!(WarmJob::attach(&job).is_none(), "nobody holds it any more");
