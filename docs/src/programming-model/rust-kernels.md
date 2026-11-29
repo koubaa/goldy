@@ -299,9 +299,10 @@ off by default. `scheme.set_automatic_fusion(true)` turns it on for one scheme,
 and `GOLDY_FUSION=1` turns it on for every scheme that never calls
 `set_automatic_fusion`. The scheme fuses each run of adjacent generated-kernel dispatches in one
 group that the rules above admit. Planning starts after the structure has
-survived one submit, and the fused pipelines compile on worker threads. The
-recorded dispatches keep running until the compiles finish, and the scheme then
-switches over in one re-record. The recorded graph is never rewritten, so
+survived one submit, and the fused pipelines compile on worker threads while that
+submit runs the recorded dispatches. The next submit switches over in one
+re-record, waiting for any compile that has not finished, so a scheme fuses on the
+same submit on every machine whatever other schemes have compiled. The recorded graph is never rewritten, so
 `NodeId`s and `set_node_param` keep addressing the recorded dispatches.
 Recording, `include`, or re-pipelining or re-gridding a constituent returns to
 the recorded graph. The fusion then comes back from the scheme's cache.

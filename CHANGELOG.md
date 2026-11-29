@@ -159,17 +159,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   failed compile leaves its region unfused. `set_node_param` on a constituent reaches the
   fused dispatch. `Scheme::fusion_report` lists the regions (with their status) and the
   rejected runs (with their `FusionRejection`). `ReplayStats` counts `fusion_promotions`,
-  `fusion_fallbacks` and `fusion_compile_failures`. `test_support` gains `FusionCompileFault`
-  and `wait_for_fusion_compiles`. A semantic region rounds the product each operation ends in
+  `fusion_fallbacks` and `fusion_compile_failures`. `test_support` gains `FusionCompileFault`.
+  A semantic region rounds the product each operation ends in
   before another reads it (`goldy_exact_mul`: SPIR-V `NoContraction`, HLSL `precise`, CUDA
   `__fmul_rn`), so no device contracts across a boundary the separate dispatches stored at.
   A fused mean divides by its length through `goldy_exact_div` (`__fdiv_rn` on CUDA), as the
   unfused kernel divides by a length it reads at run time, so the constant divisor is not
   folded into a multiply by its reciprocal.
 
-- **`Scheme::compiles_pending`** — whether a specialized variant or fused kernel is still
-  compiling, or compiled and not yet swapped in. Submits never wait for these compiles; a
-  benchmark that wants the steady state keeps submitting until it returns `false`.
+- **`Scheme::compiles_pending`** — whether a later submit will swap in a specialized variant
+  or fused kernel the scheme has already started compiling. Submitting until it returns
+  `false` takes the same number of submits on every run (see "A scheme reaches its steady
+  state on a fixed submit").
 
 - **Scheme-local temporaries** — `Scheme::temporary_buffer::<T>(len)` declares a `Temporary`,
   a buffer whose contents exist only within one submission of that scheme. It binds like a
@@ -205,6 +206,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Runtime::acquire_texture(..., init)`.
 
 ### Changed
+
+- **A scheme reaches its steady state on a fixed submit** — specialized variants and
+  fused kernels still compile on worker threads, but the submit that swaps each one in
+  is now fixed when its compile starts, and that submit waits for the compile if it has
+  not landed. A fused plan promotes on the submit after the one that planned it; a
+  specialized variant on the submit after its warm-up, or once its changed words have
+  held for the promote threshold if that is later. A variant from the cache, or one
+  another site or scheme is compiling, swaps in on the same submit. Before, each swapped
+  in on whichever submit first found its compile done, so how many submits a scheme took
+  to settle, and whether a promotion landed inside a benchmark's timed window, depended
+  on compile speed and on what other schemes on the runtime had compiled; callers polled
+  `compiles_pending` and slept. A caller now submits back to back and settles on the same
+  submit on every run, cold or warm. The submit that swaps a variant in may take as long
+  as the compile has left; steady-state submits are unchanged. **Breaking (test
+  support):** `test_support::wait_for_specialization_compiles` and
+  `test_support::wait_for_fusion_compiles` are removed; submit instead.
 
 - **Generated-kernel push ABI 5** (breaking) — native push/root constants shrink
   from 128 to 96 bytes by removing the obsolete 32-byte bindless-index region.
@@ -366,11 +383,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   evicted in between and warmed them again, and a site joined another site's compile
   only while it was still running. Which variants survived depended on the order the
   workers finished in, so how many submits a scheme took to settle varied from run to
-  run even with `Scheme::wait_for_compiles` between submits. A compile now hands its
-  variant to the sites holding it, the scheme files it in the cache as they collect it,
-  and a site joins any compile of the same variant a site still holds, finished or
-  not. A scheme that waits for its compiles between submits now takes the same submits
-  to settle on every run.
+  run even when every compile had finished before the next submit. A compile now hands
+  its variant to the sites holding it, the scheme files it in the cache as they collect
+  it, and a site joins any compile of the same variant a site still holds, finished or
+  not.
 
 - **Exact fusion keeps functions apart** — a semantic region under `MatchRecorded` left
   `exp`, `log`, `sqrt`, `sin` and `cos` unmarked, so the device could simplify one with
@@ -435,11 +451,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Fusion promotes on the same frame whether the compile cache is warm or cold** —
   fused compiles are cached per runtime, and a scheme whose regions a sibling scheme had
   already compiled used to promote on the submit that planned them, a frame earlier than
-  a cold compile. The planning submit now never promotes; the plan promotes on the first
-  later submit at which all its regions have compiled, whichever scheme compiled them, so
-  a warm cache saves the compile but not a frame. Waiting for a scheme's fused compiles
-  (`test_support::wait_for_fusion_compiles`) also waits for regions a sibling is still
-  compiling.
+  a cold compile. The planning submit now never promotes and the next submit does,
+  whichever scheme compiled the regions, so a warm cache saves the compile but not a
+  frame (see "A scheme reaches its steady state on a fixed submit").
 
 - **Submits no longer scan every stamp for a narrowed view** — cross-submit sync looked
   up a resource without a stamp of its own (a range of a buffer, as narrowed views
