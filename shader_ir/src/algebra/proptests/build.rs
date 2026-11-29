@@ -234,7 +234,7 @@ pub(super) fn build(spec: &RegionSpec) -> Built {
                 ParcelId(parcels.len() as u32 - 1)
             }
         };
-        let storage = layout(parcel, &shape, &input.layout);
+        let storage = layout(parcel, &shape, &input.layout).encoded(input.encoding);
         let id = r.input(&format!("x{n}"), &shape, storage.clone());
         storages.push((storage, shape.clone()));
         input_parcels.push((parcel, shape.clone()));
@@ -301,7 +301,7 @@ pub(super) fn build(spec: &RegionSpec) -> Built {
         b.values.push((id, shape));
     }
     for (storage, shape) in &storages {
-        if let Some((_, hi)) = storage.interval(shape, &|_| (0, rows - 1)) {
+        if let Some((_, hi)) = storage.words(shape, &|_| (0, rows - 1)) {
             let len = &mut parcels[storage.parcel.0 as usize];
             *len = (*len).max(hi as usize + 1);
         }

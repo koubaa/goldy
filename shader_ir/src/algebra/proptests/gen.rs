@@ -4,7 +4,7 @@
 //! builder (`build.rs`) resolves modulo what is in scope, so every shrink of a spec
 //! still builds a well-formed region.
 
-use crate::algebra::{BinaryOp, CmpOp, ReduceOp, UnaryOp};
+use crate::algebra::{BinaryOp, CmpOp, Encoding, ReduceOp, UnaryOp};
 use proptest::prelude::*;
 
 /// Extents values and reductions draw from: empty, unit, primes, a power of two and
@@ -90,6 +90,7 @@ pub(super) enum Layout {
 pub(super) struct InputSpec {
     pub shape: Vec<u8>,
     pub layout: Layout,
+    pub encoding: Encoding,
     /// Some: the parcel of an earlier input, so two inputs alias.
     pub shares: Option<u8>,
 }
@@ -234,11 +235,15 @@ pub(super) fn input() -> impl Strategy<Value = InputSpec> {
         1 => Just(Layout::Padded),
         1 => Just(Layout::Broadcast),
     ];
-    (shape(), layout, prop::option::weighted(0.25, any::<u8>())).prop_map(|(shape, layout, shares)| InputSpec {
-        shape,
-        layout,
-        shares,
-    })
+    let encoding = prop_oneof![3 => Just(Encoding::F32), 1 => Just(Encoding::Bf16)];
+    (shape(), layout, encoding, prop::option::weighted(0.25, any::<u8>())).prop_map(
+        |(shape, layout, encoding, shares)| InputSpec {
+            shape,
+            layout,
+            encoding,
+            shares,
+        },
+    )
 }
 
 fn value() -> impl Strategy<Value = ValueSpec> {

@@ -51,8 +51,26 @@ fn composition_matches_sequential_evaluation() {
     check(
         "composition_matches_sequential_evaluation",
         (region(), region(), data()),
-        |(a, b, data)| {
-            let (a, b) = (build(&a), build(&b));
+        |(a, mut b, data)| {
+            let a = build(&a);
+            // An encoded read of what `a` stores never forwards, which
+            // `an_encoded_read_of_written_storage_is_not_forwarded` covers; `b` reads
+            // those parcels as f32 so the floor below measures forwarding.
+            let written: Vec<ParcelId> = a
+                .region
+                .values()
+                .filter(|(_, v)| v.role == Role::Output)
+                .filter_map(|(_, v)| v.storage.as_ref().map(|s| s.parcel))
+                .collect();
+            let drawn = build(&b);
+            for (n, input) in b.inputs.iter_mut().enumerate() {
+                let name = format!("x{n}");
+                let (_, read) = drawn.region.values().find(|(_, v)| v.name == name).unwrap();
+                if written.contains(&read.storage.as_ref().unwrap().parcel) {
+                    input.encoding = Encoding::F32;
+                }
+            }
+            let b = build(&b);
             let (mut env, want) = sequential(&a, &b, &data)?;
             let mut composed = a.region.clone();
             let appended = match composed.then(&b.region) {
