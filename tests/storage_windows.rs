@@ -39,8 +39,7 @@ fn read_f32(scheme: &mut Scheme, buf: &goldy::Buffer) -> Vec<f32> {
 }
 
 fn settle_fusion(scheme: &mut Scheme) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-    loop {
+    for _ in 0..16 {
         drop(scheme.submit().expect("submit"));
         let compiling = scheme
             .fusion_report()
@@ -50,9 +49,8 @@ fn settle_fusion(scheme: &mut Scheme) {
         if scheme.replay_stats().clean_submits > 0 && !scheme.compiles_pending() && !compiling {
             return;
         }
-        assert!(std::time::Instant::now() < deadline, "fusion did not settle");
-        std::thread::sleep(std::time::Duration::from_millis(5));
     }
+    panic!("fusion did not settle: {:?}", scheme.fusion_report());
 }
 
 fn values(n: usize, salt: usize) -> Vec<f32> {

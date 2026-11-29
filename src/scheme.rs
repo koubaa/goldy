@@ -2627,22 +2627,15 @@ impl Scheme {
         node.scheme_id == self.scheme_id && self.specialization.is_promoted(self.executed_node(node.index()) as u32)
     }
 
-    /// Block until every in-flight specialization compile has finished (test support).
-    pub(crate) fn wait_for_specialization_compiles(&mut self) {
-        self.specialization.wait_for_compiles();
-    }
-
-    /// Block until every in-flight fused compile has finished (test support).
-    pub(crate) fn wait_for_fusion_compiles(&mut self) {
-        self.fusion.wait_for_compiles();
-    }
-
-    /// Whether this scheme has background compiles outstanding: a specialized variant or
-    /// fused kernel still compiling, or one compiled that later submits have yet to swap in.
+    /// Whether a later submit will swap in a specialized variant or fused kernel this
+    /// scheme has already started compiling.
     ///
-    /// Submits never wait for these compiles, so a short run measures the recorded
-    /// dispatches. A benchmark that wants the steady state keeps submitting until this
-    /// returns `false`.
+    /// Compiles run on worker threads, but the submit that swaps each one in is fixed when
+    /// it starts, and that submit waits for the compile if it has not landed. So how many
+    /// submits a scheme takes to reach its steady state depends only on what it records
+    /// and on its `set_node_param` calls, not on how fast the device compiles or what other
+    /// schemes compiled. Submitting in a loop until this returns `false` takes the same
+    /// number of submits on every run; nothing needs to wait or sleep in between.
     pub fn compiles_pending(&self) -> bool {
         self.specialization.has_pending() || self.fusion.is_compiling()
     }
@@ -9537,7 +9530,7 @@ void tint(Scattered<uint> buf, ThreadId id, uint a, uint b) { buf[0] = a + b; }
         }
     }
 
-    /// [`record`], then the first submit, with the compile it started landed.
+    /// [`record`], then the first submit.
     fn fixture(device: &Arc<Runtime>, pool: &Runtime, params: &[u32]) -> Fixture {
         let mut f = record(device, pool, params);
         frame(&mut f.scheme);
@@ -9551,10 +9544,8 @@ void tint(Scattered<uint> buf, ThreadId id, uint a, uint b) { buf[0] = a + b; }
         }
     }
 
-    /// Submit once and let any compile the predictor started finish before the next frame.
     fn frame(scheme: &mut Scheme) {
         scheme.submit().unwrap();
-        scheme.wait_for_specialization_compiles();
     }
 
     fn frames(scheme: &mut Scheme, n: u32) {
@@ -9578,12 +9569,15 @@ void tint(Scattered<uint> buf, ThreadId id, uint a, uint b) { buf[0] = a + b; }
         // The first submit warms a variant baking both recorded words; it runs universal.
         frame(&mut f.scheme);
         assert_eq!(f.scheme.replay_stats().specialization_warms, 1);
-        assert_eq!(variant_compiles(&device), 1);
+        assert!(f.scheme.compiles_pending());
         assert!(!f.scheme.node_is_specialized(node));
         assert_eq!(bound_pipeline(&f.scheme, node), universal);
 
-        // Words the caller never changed need no proof: the next submit promotes.
+        // Words the caller never changed need no proof: the next submit promotes, however
+        // long the compile takes.
         frame(&mut f.scheme);
+        assert_eq!(variant_compiles(&device), 1);
+        assert!(!f.scheme.compiles_pending());
         let stats = f.scheme.replay_stats();
         assert_eq!(stats.specialization_promotions, 1);
         assert!(f.scheme.node_is_specialized(node));
@@ -9601,6 +9595,44 @@ void tint(Scattered<uint> buf, ThreadId id, uint a, uint b) { buf[0] = a + b; }
         assert_eq!(stats.specialization_promotions, 1);
         assert_eq!(variant_compiles(&device), 1);
         assert!(f.scheme.specialization().is_idle());
+    }
+
+    #[test]
+    fn a_slow_compile_still_promotes_on_the_next_submit() {
+        let device = mock_runtime();
+        let pool = &device;
+        let mut f = record(&device, &pool, &[7, 9]);
+        with_mock(&device, |m| {
+            m.shader_create_delay = std::time::Duration::from_millis(200)
+        });
+        frame(&mut f.scheme);
+        assert!(!f.scheme.node_is_specialized(f.node));
+        frame(&mut f.scheme);
+        assert!(f.scheme.node_is_specialized(f.node), "the second submit waited for it");
+        assert_eq!(f.scheme.replay_stats().records, 2);
+        assert!(!f.scheme.compiles_pending());
+    }
+
+    #[test]
+    fn a_changed_word_promotes_on_the_submit_it_proves_itself() {
+        let device = mock_runtime();
+        let pool = &device;
+        let mut f = fixture(&device, &pool, &[7]);
+        frame(&mut f.scheme);
+        assert!(f.scheme.node_is_specialized(f.node));
+
+        with_mock(&device, |m| {
+            m.shader_create_delay = std::time::Duration::from_millis(100)
+        });
+        f.scheme.set_node_param(f.node, 0, 8).unwrap();
+        // The slot burned a promotion, so it bakes once it has held for PROMOTE submits and
+        // swaps in on the next one, whatever the compile costs.
+        frames(&mut f.scheme, PROMOTE + 1);
+        assert!(!f.scheme.node_is_specialized(f.node));
+        assert!(f.scheme.compiles_pending(), "warming");
+        frame(&mut f.scheme);
+        assert!(f.scheme.node_is_specialized(f.node));
+        assert!(!f.scheme.compiles_pending());
     }
 
     #[test]
@@ -9703,10 +9735,12 @@ void tint(Scattered<uint> buf, ThreadId id, uint a, uint b) { buf[0] = a + b; }
         }
         // The recorded word was baked at the first submit; the first flip dropped that
         // compile before it was promoted, and the slot never holds long enough again.
+        // Whether the dropped compile ran before it was dropped is up to its worker.
         let stats = f.scheme.replay_stats();
         assert_eq!(stats.specialization_warms, 1);
         assert_eq!(stats.specialization_promotions, 0);
-        assert_eq!(variant_compiles(&device), 1);
+        assert!(variant_compiles(&device) <= 1);
+        assert!(!f.scheme.compiles_pending());
     }
 
     #[test]
@@ -10070,7 +10104,7 @@ mod fusion_plan_tests {
     use crate::fusion_plan::FusionRegionStatus;
     use crate::runtime::Runtime;
     use crate::specialization::SpecializationPolicy;
-    use crate::test_support::{mock_runtime, CbReuseOverride, FusionCompileFault, SpecializationOverride};
+    use crate::test_support::{mock_runtime, with_mock, CbReuseOverride, FusionCompileFault, SpecializationOverride};
     use goldy_shader_ir::FusionRejection;
 
     #[goldy::compute(workgroup_size = [64, 1, 1])]
@@ -10161,11 +10195,8 @@ mod fusion_plan_tests {
         )
     }
 
-    /// Submit once and let any fused compile the submit started finish.
     fn frame(scheme: &mut Scheme) {
         scheme.submit().unwrap();
-        scheme.wait_for_fusion_compiles();
-        scheme.wait_for_specialization_compiles();
     }
 
     fn frames(scheme: &mut Scheme, n: u32) {
@@ -10439,16 +10470,11 @@ mod fusion_plan_tests {
         assert_eq!(scheme.executed_node_count(), 1);
     }
 
-    #[test]
-    fn submitting_until_no_compiles_are_pending_reaches_the_steady_state() {
-        let _pins = pins(true);
-        let device = mock_runtime();
-        let k = kernels(&device);
-        let p = parcels(&device, 3);
-        let ctx = device.create_context().unwrap();
-        let mut scheme = fusing(&ctx);
-        let (a, b) = record_chain(&mut scheme, &k, &p);
-
+    /// Submit a fresh chain on `ctx` back to back until nothing is pending; returns the
+    /// submits it took and the records they made.
+    fn submits_to_settle(ctx: &crate::Context, k: &Kernels, p: &[crate::Buffer]) -> (u32, u64) {
+        let mut scheme = fusing(ctx);
+        let (a, b) = record_chain(&mut scheme, k, p);
         let mut submits = 0;
         loop {
             frame(&mut scheme);
@@ -10465,6 +10491,37 @@ mod fusion_plan_tests {
         frames(&mut scheme, 3);
         assert!(!scheme.compiles_pending());
         assert_eq!(scheme.replay_stats().records, records, "settled submits only replay");
+        (submits, records)
+    }
+
+    /// Settle on submit 1, plan on 2, promote the plan and warm the fused site on 3, promote
+    /// the fused site's variant on 4, each promotion a re-record.
+    const SETTLE: (u32, u64) = (4, 4);
+
+    #[test]
+    fn submitting_back_to_back_reaches_the_steady_state_on_a_fixed_submit() {
+        let _pins = pins(true);
+        let device = mock_runtime();
+        let k = kernels(&device);
+        let p = parcels(&device, 3);
+        let ctx = device.create_context().unwrap();
+        assert_eq!(submits_to_settle(&ctx, &k, &p), SETTLE, "cold caches");
+        assert_eq!(submits_to_settle(&ctx, &k, &p), SETTLE, "warm runtime cache");
+        let other = device.create_context().unwrap();
+        assert_eq!(submits_to_settle(&other, &k, &p), SETTLE, "another context");
+    }
+
+    #[test]
+    fn slow_compiles_do_not_move_promotion() {
+        let _pins = pins(true);
+        let device = mock_runtime();
+        let k = kernels(&device);
+        let p = parcels(&device, 3);
+        let ctx = device.create_context().unwrap();
+        with_mock(&device, |m| {
+            m.shader_create_delay = std::time::Duration::from_millis(150)
+        });
+        assert_eq!(submits_to_settle(&ctx, &k, &p), SETTLE);
     }
 
     #[test]

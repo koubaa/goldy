@@ -686,7 +686,6 @@ fn automatic_case(
     for frame in 1..=FRAMES {
         let want = read_back(&mut unfused, &unfused_pool)?;
         let got = read_back(&mut fused, &fused_pool)?;
-        goldy::test_support::wait_for_fusion_compiles(&mut fused);
         check_model(&want, &bound)?;
         compare(&format!("frame {frame}"), &want, &got, &bound, exact)?;
         bound = model_from(spec, bound);
@@ -722,7 +721,6 @@ fn plan(device: &Runtime, k: &Kernels, spec: &ChainSpec, policy: ArithmeticPolic
     record(&mut scheme, k, spec, &pool)?;
     for _ in 0..3 {
         drop(scheme.submit().map_err(fail)?);
-        goldy::test_support::wait_for_fusion_compiles(&mut scheme);
     }
     let report = scheme.fusion_report();
     let labels = |l: &[goldy::SchemeLabel]| l.iter().map(|l| l.as_str().to_string()).collect::<Vec<_>>();

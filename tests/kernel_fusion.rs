@@ -339,8 +339,6 @@ fn submit_and_check(scheme: &mut Scheme, parcels: &[Buffer], want: &[Vec<f32>], 
             );
         }
     }
-    goldy::test_support::wait_for_specialization_compiles(scheme);
-    goldy::test_support::wait_for_fusion_compiles(scheme);
     Ok(())
 }
 
@@ -796,7 +794,6 @@ fn main() {
                 assert_eq!(stats.fusion_promotions, 1);
                 assert_eq!(stats.records, 2);
 
-                goldy::test_support::wait_for_fusion_compiles(&mut sibling);
                 submit_and_check(&mut sibling, &sibling_p, &want, "sibling frame 3")?;
                 assert_eq!(sibling.executed_node_count(), 1);
                 Ok(())

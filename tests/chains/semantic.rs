@@ -612,7 +612,6 @@ fn twin_case(
                 .map(|t| Ok((&mut sub >> t.buffer()).take::<f32>().map_err(fail)?.to_vec()))
                 .collect::<Result<_, TestCaseError>>()?;
             drop(sub);
-            goldy::test_support::wait_for_fusion_compiles(scheme);
             read.push(got);
         }
         if !exact {

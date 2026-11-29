@@ -371,7 +371,6 @@ mod imp {
                 let i = i as u32;
                 assert_eq!(val, i * factor + bias, "{what}: element {i}");
             }
-            goldy::test_support::wait_for_specialization_compiles(scheme);
         };
 
         // Neither word has changed since recording: frame 1 starts the compile baking both,

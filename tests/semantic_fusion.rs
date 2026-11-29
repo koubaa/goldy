@@ -150,7 +150,6 @@ impl Twin {
                     .map(|t| (&mut sub >> t.buffer()).take::<u8>().expect("take").to_vec())
                     .collect();
                 drop(sub);
-                goldy::test_support::wait_for_fusion_compiles(scheme);
                 parcels.push(got);
             }
             self.pin(0);
@@ -172,7 +171,6 @@ impl Twin {
                 self.pin(run);
                 let scheme = &mut self.runs[run].0;
                 drop(scheme.submit().expect("submit"));
-                goldy::test_support::wait_for_fusion_compiles(scheme);
             }
         }
         self.pin(0);
@@ -181,8 +179,7 @@ impl Twin {
     /// Submit until every specializing scheme runs its variants and nothing is left
     /// compiling.
     fn settle(&mut self) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-        loop {
+        for _ in 0..16 {
             self.submit(1);
             let settled = self
                 .runs
@@ -194,11 +191,8 @@ impl Twin {
             if settled {
                 return;
             }
-            assert!(std::time::Instant::now() < deadline, "specialization did not settle");
-            for (scheme, _, _) in &mut self.runs {
-                goldy::test_support::wait_for_specialization_compiles(scheme);
-            }
         }
+        panic!("specialization did not settle");
     }
 
     /// Set user slot `slot` of returned node `node` in both schemes.
@@ -935,7 +929,6 @@ fn matrix_product_on_matrix_units_when_rounding_is_admitted() {
             })
             .collect();
         drop(sub);
-        goldy::test_support::wait_for_fusion_compiles(&mut scheme);
         let fused = scheme.executed_node_count() == 1;
         let (mut from_rounded, mut from_exact) = (0f64, 0f64);
         for (e, (&c, &relu)) in got[0].iter().zip(&got[1]).enumerate() {
@@ -968,7 +961,6 @@ fn matrix_product_on_matrix_units_when_rounding_is_admitted() {
     scheme.set_contraction_precision(ContractionPrecision::Exact);
     for _ in 0..4 {
         drop(scheme.submit().expect("submit"));
-        goldy::test_support::wait_for_fusion_compiles(&mut scheme);
     }
     if library_gemm(&device) {
         assert!(scheme.fusion_report().regions.is_empty());
@@ -1010,7 +1002,6 @@ fn a_product_the_library_runs_faster_stays_with_it() {
     let (_relu, _) = gemm_relu(&mut kernels.recorder(&mut scheme), &t).expect("record");
     for _ in 0..3 {
         drop(scheme.submit().expect("submit"));
-        goldy::test_support::wait_for_fusion_compiles(&mut scheme);
     }
     // One tile a subgroup on matrix units is far slower than the library at this size,
     // which saving the epilogue's dispatch does not repay.
@@ -1029,7 +1020,6 @@ fn a_product_the_library_runs_faster_stays_with_it() {
     scheme.set_fusion_cost_model(model);
     for _ in 0..3 {
         drop(scheme.submit().expect("submit"));
-        goldy::test_support::wait_for_fusion_compiles(&mut scheme);
     }
     assert_one_semantic_region(&scheme, 2);
 }
@@ -1416,7 +1406,6 @@ fn unit_init() -> Vec<Init> {
 fn promote(scheme: &mut Scheme) {
     for _ in 0..24 {
         drop(scheme.submit().expect("submit"));
-        goldy::test_support::wait_for_fusion_compiles(scheme);
         if scheme.executed_node_count() < scheme.ir_node_count() {
             return;
         }
@@ -1559,7 +1548,6 @@ fn turning_fusion_off_after_promotion_resubmits() {
     let mut promoted = false;
     for _ in 0..24 {
         drop(scheme.submit().expect("submit"));
-        goldy::test_support::wait_for_fusion_compiles(&mut scheme);
         promoted = scheme
             .fusion_report()
             .regions
@@ -1625,7 +1613,6 @@ fn fused_program_cache_is_keyed_by_arithmetic_policy() {
     for (scheme, _, _, _, _) in &mut schemes {
         for _ in 0..24 {
             drop(scheme.submit().expect("submit"));
-            goldy::test_support::wait_for_fusion_compiles(scheme);
             if scheme
                 .fusion_report()
                 .regions
