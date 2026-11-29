@@ -15,6 +15,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Scheme::compiles_pending` is true, reaches the steady state in a number of submits
   that does not depend on how long compiles take, without polling or sleeping.
 
+- **`MemoryExchange::bind_deposit_with_depth`** — a deposit that keeps a fixed number of
+  staging backings to itself, allocates them on its first writes and then writes them in
+  turn, waiting for a backing's last submission to retire when its turn comes. A
+  deposit from `bind_deposit` allocates another backing whenever the earlier ones are
+  still in flight, so how many it ends up with, and when a retained partition records a
+  slot for each, depends on how fast the GPU retires submissions. A scheme paced by a
+  `FrameOrchestrator` of the same depth never waits on one, and records its last deposit
+  slot by that submit.
+
 - **Buffers past one storage binding** — `RuntimeCapabilities::storage_binding_range`
   reports how many bytes one storage binding addresses (Vulkan `maxStorageBufferRange`,
   128 MiB on lavapipe; unbounded elsewhere), and `Runtime::storage_binding_range` the
