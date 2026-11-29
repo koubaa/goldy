@@ -327,7 +327,9 @@ fn buffer_stride_for_arg_index(state: &MetalState, index: u32, cat: ResourceCate
     state
         .buffers
         .values()
-        .find(|b| b.arg_buffer_index == index && b.access == expected_kind)
+        .find(|b| {
+            !b.is_withdraw_staging && !b.is_deposit_staging && b.arg_buffer_index == index && b.access == expected_kind
+        })
         .and_then(|b| b.element_stride)
 }
 use anyhow::{Context, Result};

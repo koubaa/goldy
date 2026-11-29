@@ -591,6 +591,10 @@ impl GpuBackend for MetalBackend {
         buffer::alloc_readback_buffer(&mut self.state, device, size)
     }
 
+    fn alloc_deposit_staging_buffer(&mut self, device: DeviceHandle, size: u64) -> Result<BufferHandle> {
+        buffer::alloc_deposit_staging_buffer(&mut self.state, device, size)
+    }
+
     fn host_read_mapping(&self, buffer: BufferHandle) -> Option<crate::backend::HostMapping> {
         let buf = self.state.buffers.get(&buffer)?;
         if !buf.placement.host_mapped() {

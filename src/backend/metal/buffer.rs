@@ -208,6 +208,7 @@ fn insert_buffer_common(
             access,
             view_byte_offset,
             is_withdraw_staging: false,
+            is_deposit_staging: false,
             texture_copy_footprint: None,
         },
     );
@@ -479,6 +480,7 @@ pub(super) fn create_view(
             access: BufferKind::Scattered,
             view_byte_offset: Some(offset),
             is_withdraw_staging: false,
+            is_deposit_staging: false,
             texture_copy_footprint: None,
         },
     );
@@ -596,6 +598,7 @@ pub(super) fn resize(
             access: old_state.access,
             view_byte_offset: None,
             is_withdraw_staging: false,
+            is_deposit_staging: false,
             texture_copy_footprint: None,
         },
     );
@@ -804,7 +807,11 @@ pub(super) fn size(state: &MetalState, buffer_handle: BufferHandle) -> u64 {
 
 /// Get the bindless index for a buffer.
 pub(super) fn bindless_index(state: &MetalState, buffer_handle: BufferHandle) -> Option<u32> {
-    state.buffers.get(&buffer_handle).map(|b| b.arg_buffer_index)
+    state
+        .buffers
+        .get(&buffer_handle)
+        .filter(|b| !b.is_withdraw_staging && !b.is_deposit_staging)
+        .map(|b| b.arg_buffer_index)
 }
 
 /// Fill buffer region with zeros.
@@ -932,6 +939,51 @@ pub(super) fn alloc_readback_buffer(
             access: BufferKind::Scattered,
             view_byte_offset: None,
             is_withdraw_staging: true,
+            is_deposit_staging: false,
+            texture_copy_footprint: None,
+        },
+    );
+    Ok(handle)
+}
+
+/// Allocate a shared-storage staging buffer for exchange-local deposit copies
+/// (no active-heap sub-allocation, no argument-buffer slot, no compute residency).
+///
+/// Deposit staging backings are exclusively blit sources (`CopyBuffer` /
+/// `CopyBufferToTextureParcel`) and are never read through the bindless argument
+/// buffer. Keeping them off the active compute `MTLHeap` and global `argument_buffer`
+/// avoids synchronizing against an in-flight command buffer that has those resources
+/// bound when a new staging backing is allocated mid-flight.
+pub(super) fn alloc_deposit_staging_buffer(
+    state: &mut MetalState,
+    device_handle: DeviceHandle,
+    size: u64,
+) -> Result<BufferHandle> {
+    let logical_device = state.devices.get(&device_handle).context("Invalid device handle")?;
+    let buffer = logical_device.device.new_buffer(
+        size,
+        MTLResourceOptions::StorageModeShared | MTLResourceOptions::CPUCacheModeDefaultCache,
+    );
+    debug_assert_not_managed(&buffer);
+    let handle = state.next_buffer_handle;
+    state.next_buffer_handle += 1;
+    state.buffers.insert(
+        handle,
+        BufferState {
+            device_handle,
+            buffer,
+            size,
+            allocation_size: size,
+            is_device_allocated: true,
+            placement: crate::backend::metal_storage::MetalBufferPlacement::SharedDevice,
+            arg_buffer_index: 0,
+            flags: BufferFlags::CPU_WRITABLE,
+            element_stride: None,
+            parent_for_view: None,
+            access: BufferKind::Scattered,
+            view_byte_offset: None,
+            is_withdraw_staging: false,
+            is_deposit_staging: true,
             texture_copy_footprint: None,
         },
     );

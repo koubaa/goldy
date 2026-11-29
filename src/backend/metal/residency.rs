@@ -26,7 +26,7 @@ const _: () = assert!(std::mem::size_of::<&mtl::ResourceRef>() == std::mem::size
 
 #[inline]
 fn buffer_resource_ptr(state: &BufferState) -> Option<usize> {
-    if state.is_withdraw_staging {
+    if state.is_withdraw_staging || state.is_deposit_staging {
         return None;
     }
     let buf_ref: &mtl::BufferRef = &state.buffer;

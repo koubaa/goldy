@@ -1555,6 +1555,8 @@ pub(crate) struct BufferState {
     pub view_byte_offset: Option<u64>,
     /// Grant-read staging buffer (shared storage, CPU-readable; no shader binding).
     pub is_withdraw_staging: bool,
+    /// Exchange-local deposit staging buffer (shared storage, CPU-writable; blit-only, no shader binding).
+    pub is_deposit_staging: bool,
     pub texture_copy_footprint: Option<crate::backend::TextureCopyFootprint>,
 }
 

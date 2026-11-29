@@ -1282,6 +1282,12 @@ pub(crate) trait GpuBackend:
     }
     /// Allocate a persistently mapped READBACK staging buffer for host-claim staging (no bindless slot).
     fn alloc_readback_buffer(&mut self, device: DeviceHandle, size: u64) -> Result<BufferHandle>;
+    /// Allocate a CPU-writable staging buffer for exchange-local deposit copies (`CopyBuffer` /
+    /// `CopyBufferToTextureParcel` sources). Never shader-bound; backends may keep it off
+    /// shader-visible heaps, bindless descriptor tables, and compute residency sets.
+    fn alloc_deposit_staging_buffer(&mut self, device: DeviceHandle, size: u64) -> Result<BufferHandle> {
+        self.create_buffer(device, size, BufferKind::Scattered, None, BufferFlags::CPU_WRITABLE)
+    }
     /// Read bytes from a buffer created by [`Self::alloc_readback_buffer`].
     fn read_readback_buffer(&self, buffer: BufferHandle, output: &mut [u8]) -> Result<()>;
     /// Release a host-read staging buffer.
