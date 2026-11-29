@@ -32,7 +32,7 @@
 //! matrix products, reductions and relocations, whose grids differ from their
 //! consumers'. The remaining nodes are matched by composing kernel bodies.
 
-use crate::backend::ComputePipelineHandle;
+use crate::backend::{BufferHandle, ComputePipelineHandle};
 use crate::fusion_cost::FusionCostModel;
 use crate::kernel::{
     access_kind_to_node, admit, prepare_fused_for_policy, prepare_synthesized, ArgShape, PreparedKernel, StageView,
@@ -221,6 +221,21 @@ pub struct FusionRegion {
     /// [`crate::FusionCostModel`] estimates it and its constituents take.
     pub cost: Option<FusionCost>,
     pub status: FusionRegionStatus,
+}
+
+/// A promoted [`FusionTier::Semantic`] region as the operations it fuses, for checking
+/// its kernel against [`goldy_shader_ir::algebra::Region::evaluate`].
+#[doc(hidden)]
+#[derive(Debug, Clone)]
+pub struct SemanticRegionModel {
+    pub labels: Vec<SchemeLabel>,
+    /// The constituents' operations, composed.
+    pub region: goldy_shader_ir::algebra::Region,
+    /// What `ParcelId(i)` of `region` binds: the position of its buffer among those
+    /// asked about, or `None` for a scheme temporary or any other buffer.
+    pub parcels: Vec<Option<usize>>,
+    /// The value of each scalar parameter of `region`, by parameter.
+    pub scalars: Vec<f32>,
 }
 
 /// Estimated times of a fused kernel and of the dispatches it replaces.
@@ -1086,6 +1101,43 @@ impl FusionPlanner {
                 Err(err) => self.compiles.land(id, Err(format!("spawn fusion worker: {err}"))),
             }
         }
+    }
+
+    /// The promoted semantic regions' models, with parcels located among `buffers`.
+    pub(crate) fn semantic_models(&self, ir: &GraphIR, buffers: &[BufferHandle]) -> Vec<SemanticRegionModel> {
+        let promoted = self.regions.iter().filter(|r| r.status == FusionRegionStatus::Promoted);
+        promoted
+            .filter_map(|r| {
+                let Program::Semantic(program) = &r.program else {
+                    return None;
+                };
+                let parcels = program
+                    .parcels
+                    .iter()
+                    .map(|p| match p.resource {
+                        SiteResource::Buffer(b) => buffers.iter().position(|&x| x == b),
+                        SiteResource::Temporary(_) => None,
+                    })
+                    .collect();
+                let scalars = program
+                    .scalars
+                    .iter()
+                    .map(|&(k, scalar)| match scalar {
+                        SiteScalar::Bits(bits) => Some(f32::from_bits(bits)),
+                        SiteScalar::Slot(slot) => match &ir.nodes[r.nodes.start + k].kind {
+                            NodeKind::Dispatch { user_slots, .. } => user_slots.get(slot).map(|&b| f32::from_bits(b)),
+                            _ => None,
+                        },
+                    })
+                    .collect::<Option<Vec<f32>>>()?;
+                Some(SemanticRegionModel {
+                    labels: r.nodes.clone().map(|i| ir.nodes[i].label.clone()).collect(),
+                    region: program.graph.region().clone(),
+                    parcels,
+                    scalars,
+                })
+            })
+            .collect()
     }
 
     pub(crate) fn report(&self, ir: &GraphIR, node_id: impl Fn(usize) -> NodeId) -> FusionReport {

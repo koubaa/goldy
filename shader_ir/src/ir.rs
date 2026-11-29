@@ -79,6 +79,18 @@ pub enum BuiltinFn {
     /// `(a, b)`: the f32 quotient `a / b`, rounded on its own, so the device does not
     /// rewrite it (a constant divisor into a multiply by its reciprocal, say).
     ExactDiv,
+    /// `(x)`: the f32 `sqrt(x)`, computed on its own, so the device does not simplify
+    /// it with the function or operation that reads it.
+    ExactSqrt,
+    /// `(x)`: the f32 `exp(x)`, computed on its own, as [`Self::ExactSqrt`].
+    ExactExp,
+    /// `(x)`: the f32 `log(x)`, computed on its own, as [`Self::ExactSqrt`]: not
+    /// `x` when it reads an `exp`.
+    ExactLog,
+    /// `(x)`: the f32 `sin(x)`, computed on its own, as [`Self::ExactSqrt`].
+    ExactSin,
+    /// `(x)`: the f32 `cos(x)`, computed on its own, as [`Self::ExactSqrt`].
+    ExactCos,
     /// Bitcast a `u32` to `f32` (`asfloat`).
     AsFloat,
 }

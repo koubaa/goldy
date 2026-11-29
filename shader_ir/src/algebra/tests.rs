@@ -383,6 +383,91 @@ fn validation_rejects_ill_formed_regions() {
 }
 
 #[test]
+fn substitution_does_not_capture_reader_indices() {
+    let n = 4;
+    let mut r = Region::new();
+    let i = r.index("i");
+    let j = r.index("j");
+    let x = r.input("x", &[n, n], Storage::packed(ParcelId(0), &[n, n]));
+    let p = r.temporary("p", &[n], &[i], Term::sum(j, n, Term::read(x, [i, j])));
+    let y = r.output(
+        "y",
+        &[n],
+        &[j],
+        Term::read(p, [j]) * Term::index_value(j),
+        Storage::packed(ParcelId(1), &[n]),
+    );
+    let env = Environment::new()
+        .with_parcel(ParcelId(0), data(3, n * n))
+        .with_parcel(ParcelId(1), vec![0.0; n as usize]);
+
+    let fused = rewritten(&r, |f| assert_eq!(f.inline_temporaries(), 1));
+    assert!(
+        !fused.show_definition(y).unwrap().contains("x[j, j]"),
+        "{}",
+        fused.show_definition(y).unwrap()
+    );
+    assert_exact(&r, &fused, &env);
+}
+
+#[test]
+fn substitution_keeps_guarded_reads_valid() {
+    // `c` concatenates even elements of `a` and `b`; substituting it at constant and strided rows leaves
+    // guards like `0 < 2` and `i * 2 + 1 < 2`, whose untaken branches read out of range.
+    let mut r = Region::new();
+    let i = r.index("i");
+    let a = r.input("a", &[3], Storage::packed(ParcelId(0), &[3]));
+    let b = r.input("b", &[3], Storage::packed(ParcelId(1), &[3]));
+    let c = r.temporary(
+        "c",
+        &[5],
+        &[i],
+        Term::select(i, CmpOp::Lt, 2i64, Term::read(a, [i * 2]), Term::read(b, [i - 2])),
+    );
+    r.output(
+        "y",
+        &[2],
+        &[i],
+        Term::read(c, [Affine::from(0)]) + Term::read(c, [Affine::from(4)]) + Term::read(c, [i * 2 + 1]),
+        Storage::packed(ParcelId(2), &[2]),
+    );
+    r.validate().unwrap();
+    let env = Environment::new()
+        .with_parcel(ParcelId(0), data(1, 3))
+        .with_parcel(ParcelId(1), data(2, 3))
+        .with_parcel(ParcelId(2), vec![0.0; 2]);
+
+    let fused = rewritten(&r, |f| assert_eq!(f.substitute(c), Ok(3)));
+    assert_exact(&r, &fused, &env);
+
+    // A window `c[i + j]` leaves `i + j < 2 ? a[2*i + 2*j]`, a guard of two indices.
+    let mut window = r.clone();
+    let j = window.index("j");
+    window.output(
+        "w",
+        &[3],
+        &[i],
+        Term::sum(j, 3, Term::read(c, [Affine::from(i) + Affine::from(j)])),
+        Storage::packed(ParcelId(3), &[3]),
+    );
+    window.validate().unwrap();
+    let fused = rewritten(&window, |f| assert_eq!(f.substitute(c), Ok(4)));
+    let window_env = env.clone().with_parcel(ParcelId(3), vec![0.0; 3]);
+    assert_exact(&window, &fused, &window_env);
+
+    // At a parameter the guard becomes `pos < 2`, which must narrow `pos`.
+    let mut r = r.clone();
+    let pos = r.index_param("pos", 0..5);
+    r.output("z", &[], &[], Term::read(c, [pos]), Storage::packed(ParcelId(3), &[]));
+    r.validate().unwrap();
+    let fused = rewritten(&r, |f| assert_eq!(f.substitute(c), Ok(4)));
+    for p in 0..5 {
+        let env = env.clone().with_index_param(pos, p).with_parcel(ParcelId(3), vec![0.0]);
+        assert_exact(&r, &fused, &env);
+    }
+}
+
+#[test]
 fn alpha_equivalence_respects_free_indices() {
     let mut r = Region::new();
     let i = r.index("i");

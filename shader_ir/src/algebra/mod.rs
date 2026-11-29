@@ -52,6 +52,8 @@ mod encoding_tests;
 #[cfg(test)]
 mod op_tests;
 #[cfg(test)]
+mod proptests;
+#[cfg(test)]
 mod tests;
 
 pub use affine::{Affine, IndexParam, IndexVar, Sym};

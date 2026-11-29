@@ -360,6 +360,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Exact fusion keeps functions apart** — a semantic region under `MatchRecorded` left
+  `exp`, `log`, `sqrt`, `sin` and `cos` unmarked, so the device could simplify one with
+  the function reading it once fusion joined them: lavapipe compiled a fused
+  `log(exp(x))` to `x`, a few ulps from the recorded pair. `Region::round_results`
+  now rounds those results too, and they lower to `goldy_exact_sqrt` / `_exp` / `_log` /
+  `_sin` / `_cos` in `goldy_exp` (SPIR-V `NoContraction`, HLSL `precise`).
+  `goldy::kernel::ir::BuiltinFn` gains `ExactSqrt`, `ExactExp`, `ExactLog`, `ExactSin`
+  and `ExactCos`; exhaustive matches need new arms. `Relaxed` kernels are unchanged.
+  The arithmetic-policy docs now say that byte equivalence does not cover the sign of
+  a zero or the bits of a NaN, which Vulkan leaves open.
+
+- **Validation accepts reads behind guards it can decide** — `Region::validate` bounded
+  a guarded read only when the guard compared one index with a unit coefficient, so
+  substituting a concatenation such as `i < 2 ? a[2i] : b[i - 2]` into a reader at a
+  constant row, a parameter or a window `i + j` failed validation and the region did
+  not fuse. Constant guards now decide their branch, and other guards narrow the reads
+  they cover through the affine expression they compare.
+
 - **Vulkan storage descriptors stay within `maxStorageBufferRange`** — a storage buffer
   larger than the device's range wrote a descriptor over the whole buffer, which
   violates `VUID-VkWriteDescriptorSet-descriptorType-00333`; lavapipe happened to read

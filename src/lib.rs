@@ -224,6 +224,15 @@ pub mod test_support {
     #[cfg(all(feature = "cuda", feature = "graphics", feature = "dx12", target_os = "windows"))]
     use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
+    pub use crate::fusion_plan::SemanticRegionModel;
+
+    /// The operations each promoted semantic region of `scheme` fuses, with each parcel
+    /// located among `buffers`, so a test can evaluate a fused kernel's region in the
+    /// interpreter and compare it with what the kernel stored.
+    pub fn semantic_region_models(scheme: &crate::Scheme, buffers: &[&crate::Parcel]) -> Vec<SemanticRegionModel> {
+        scheme.semantic_region_models(buffers)
+    }
+
     /// How many fused kernels the live contexts on this runtime have started
     /// compiling. A cache hit does not increment it.
     pub fn fusion_compiles_started(runtime: &Runtime) -> u64 {
@@ -232,6 +241,15 @@ pub mod test_support {
 
     pub fn mock_runtime() -> Arc<Runtime> {
         Arc::new(Runtime::from_backend(Box::new(MockBackend::new())).expect("mock device"))
+    }
+
+    /// [`mock_runtime`] reporting `contraction` as its
+    /// [`crate::RuntimeCapabilities::fp_contraction`], so planning can be checked
+    /// against any device's compilers.
+    pub fn mock_runtime_contracting(contraction: crate::FpContraction) -> Arc<Runtime> {
+        let mut backend = MockBackend::new();
+        backend.fp_contraction = contraction;
+        Arc::new(Runtime::from_backend(Box::new(backend)).expect("mock device"))
     }
 
     /// Realize a host claim as `u32` elements (test helper replacing withdraw consume).

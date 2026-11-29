@@ -29,6 +29,11 @@ those epilogue values; native libraries honor other alpha/beta).
 | Metal | Metal Performance Shaders | `GOLDY_MATMUL=fallback` |
 | Vulkan, DX12, WebGPU, CPU | Goldy stdlib kernels | — |
 
+MPS writes nothing on the virtual GPU of GitHub's Apple-silicon macOS runners, though
+Apple's [`MPSSupportsMTLDevice`](https://developer.apple.com/documentation/metalperformanceshaders/mpssupportsmtldevice(_:))
+reports that device as supported. The `Metal Tests (macOS)` CI job therefore sets
+`GOLDY_MATMUL=fallback`, and MPS itself is untested in CI.
+
 A GEMV here is `n = 1`, no transposes, `alpha = 1`, `beta = 0`. On CUDA, cuBLAS
 `sgemv` picks a split-K kernel plus a separate reduction for decode-sized matrices
 (a few hundred rows and columns). Goldy's `gemv_f32` reduces each row with one

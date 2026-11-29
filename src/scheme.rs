@@ -2756,6 +2756,16 @@ impl Scheme {
         })
     }
 
+    /// [`crate::test_support::semantic_region_models`].
+    pub(crate) fn semantic_region_models(
+        &self,
+        buffers: &[&crate::Parcel],
+    ) -> Vec<crate::fusion_plan::SemanticRegionModel> {
+        let handles: Vec<_> = buffers.iter().filter_map(|b| b.buffer_handle()).collect();
+        assert_eq!(handles.len(), buffers.len(), "every parcel asked about is a buffer");
+        self.fusion.semantic_models(&self.desc.ir, &handles)
+    }
+
     /// Number of nodes the next submit executes: recorded nodes, less those fused away.
     #[doc(hidden)]
     pub fn executed_node_count(&self) -> usize {

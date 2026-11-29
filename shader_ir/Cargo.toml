@@ -12,3 +12,6 @@ keywords = ["gpu", "graphics", "shader", "ir"]
 categories = ["graphics"]
 
 [dependencies]
+
+[dev-dependencies]
+proptest = { version = "1.12", default-features = false, features = ["std"] }

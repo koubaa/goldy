@@ -125,6 +125,7 @@ cocoa = { version = "0.26", optional = true }
 [dev-dependencies]
 tempfile = "3"
 libtest-mimic = "0.8"
+proptest = { version = "1.12", default-features = false, features = ["std"] }
 
 # FLIP perceptual image comparison for screenshot tests
 nv-flip = "0.1"
@@ -304,6 +305,14 @@ harness = false
 
 [[test]]
 name = "kernel_fusion"
+harness = false
+
+[[test]]
+name = "fusion_chains"
+harness = false
+
+[[test]]
+name = "semantic_chains"
 harness = false
 
 [[test]]

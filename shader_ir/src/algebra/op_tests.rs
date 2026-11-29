@@ -541,6 +541,31 @@ fn a_rounded_quotient_stays_a_division() {
 }
 
 #[test]
+fn a_function_of_a_function_stays_two_functions() {
+    let m = 9;
+    let mut graph = Graph::new();
+    graph
+        .push(map(&[("x", 0)], ("e", 1), m, Term::unary(UnaryOp::Exp, Term::arg(0))))
+        .unwrap();
+    graph
+        .push(map(&[("e", 1)], ("out", 2), m, Term::unary(UnaryOp::Log, Term::arg(0))))
+        .unwrap();
+    assert_sequential(
+        &graph,
+        &env(&[(0, data(1, m)), (1, vec![0.0; m as usize]), (2, vec![0.0; m as usize])]),
+    );
+    let slang = source(&lower(graph.region(), &[]).unwrap());
+    // Each function is computed on its own, so the device cannot cancel the pair.
+    assert!(
+        slang.contains("goldy_exact_log(goldy_exact_exp(p0[((uint)c3)]))"),
+        "{slang}"
+    );
+    let relaxed = source(&lower_graph_relaxed(&graph, &[], &Target::default(), ContractionPrecision::Exact).unwrap());
+    assert!(relaxed.contains("log(exp(p0[((uint)c3)]))"), "{relaxed}");
+    assert!(!relaxed.contains("goldy_exact"), "{relaxed}");
+}
+
+#[test]
 fn sequential_siblings_share_a_loop() {
     let (m, k) = (6, 50);
     let sequential = |names, parcels| {

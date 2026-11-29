@@ -409,6 +409,7 @@ impl Region {
                 reader: id,
                 name: &value.name,
                 ranges: HashMap::new(),
+                facts: Vec::new(),
                 bound: Vec::new(),
             };
             for (&v, &extent) in def.domain.iter().zip(&value.shape) {
@@ -429,6 +430,8 @@ struct Check<'a> {
     reader: ValueId,
     name: &'a str,
     ranges: HashMap<Sym, (i64, i64)>,
+    /// Ranges guards imply for affine expressions of several symbols.
+    facts: Vec<(Affine, i64, i64)>,
     bound: Vec<IndexVar>,
 }
 
@@ -445,13 +448,14 @@ impl Check<'_> {
     }
 
     fn range(&self, sym: Sym) -> Option<(i64, i64)> {
-        match sym {
-            Sym::Index(_) => self.ranges.get(&sym).copied(),
+        // A guard narrows a parameter below its declared range.
+        self.ranges.get(&sym).copied().or_else(|| match sym {
+            Sym::Index(_) => None,
             Sym::Param(p) => {
                 let r = self.region.param_range(p);
                 Some((r.start, r.end - 1))
             }
-        }
+        })
     }
 
     fn affine(&self, a: &Affine) -> Result<(i64, i64), RegionError> {
@@ -527,7 +531,26 @@ impl Check<'_> {
             });
         }
         for (axis, (a, &extent)) in index.iter().zip(&target.shape).enumerate() {
-            let bounds = self.affine(a)?;
+            let mut bounds = self.affine(a)?;
+            for (d, lo, hi) in &self.facts {
+                // `a = m·d + c` lies in `m·[lo, hi] + c`.
+                let (sym, cd) = d.terms()[0];
+                let ca = a.terms().iter().find(|(s, _)| *s == sym).map_or(0, |&(_, c)| c);
+                if ca == 0 || ca % cd != 0 {
+                    continue;
+                }
+                let m = ca / cd;
+                let rest = a.clone() - d.clone() * m;
+                if !rest.terms().is_empty() {
+                    continue;
+                }
+                let c = rest.constant_term();
+                let (x, y) = (
+                    lo.saturating_mul(m).saturating_add(c),
+                    hi.saturating_mul(m).saturating_add(c),
+                );
+                bounds = (bounds.0.max(x.min(y)), bounds.1.min(x.max(y)));
+            }
             if bounds.0 < 0 || bounds.1 >= i64::from(extent) {
                 return Err(RegionError::OutOfBounds {
                     value: self.name.to_string(),
@@ -550,7 +573,28 @@ impl Check<'_> {
         taken: bool,
         branch: &Term,
     ) -> Result<(), RegionError> {
-        let Some((sym, lo, hi)) = refine(&(lhs.clone() - rhs.clone()), cmp, taken) else {
+        let d = lhs.clone() - rhs.clone();
+        if d.terms().is_empty() {
+            // A branch that is never taken reads nothing.
+            let holds = cmp.holds(d.constant_term(), 0);
+            return if holds == taken { self.term(branch) } else { Ok(()) };
+        }
+        if d.terms().len() > 1 {
+            let Some((lo, hi)) = relation(cmp, taken) else {
+                return self.term(branch);
+            };
+            let (lo, hi) = (lo.unwrap_or(i64::MIN), hi.unwrap_or(i64::MAX));
+            let bounds = self.affine(&d)?;
+            if bounds.0.max(lo) > bounds.1.min(hi) {
+                // The branch is never taken.
+                return Ok(());
+            }
+            self.facts.push((d, lo, hi));
+            let result = self.term(branch);
+            self.facts.pop();
+            return result;
+        }
+        let Some((sym, lo, hi)) = refine(&d, cmp, taken) else {
             return self.term(branch);
         };
         let Some(old) = self.range(sym) else {
@@ -571,50 +615,39 @@ impl Check<'_> {
     }
 }
 
-/// The range of the single unit-coefficient symbol in `d` implied by `d cmp 0` holding
-/// (`taken`) or failing. `None` when the condition does not have that shape.
+/// The range of `d` implied by `d cmp 0` holding (`taken`) or failing, unbounded where
+/// `None`. `None` when the branch implies no single interval.
+fn relation(cmp: CmpOp, taken: bool) -> Option<(Option<i64>, Option<i64>)> {
+    Some(match (cmp, taken) {
+        (CmpOp::Lt, true) => (None, Some(-1)),
+        (CmpOp::Lt, false) => (Some(0), None),
+        (CmpOp::Le, true) => (None, Some(0)),
+        (CmpOp::Le, false) => (Some(1), None),
+        (CmpOp::Eq, true) | (CmpOp::Ne, false) => (Some(0), Some(0)),
+        (CmpOp::Eq, false) | (CmpOp::Ne, true) => return None,
+    })
+}
+
+/// The range of the single symbol in `d` implied by `d cmp 0` holding (`taken`) or failing.
+/// An empty range when the branch is never taken; `None` when `d` has several symbols or
+/// the branch implies no single interval.
 fn refine(d: &Affine, cmp: CmpOp, taken: bool) -> Option<(Sym, i64, i64)> {
-    let [(sym, coefficient)] = d.terms() else {
+    let [(sym, c)] = d.terms() else {
         return None;
     };
-    // With `d = c·s + k` and `c = ±1`, `d < 0` is `s < -k` or `s > k`.
-    let k = d.constant_term();
-    let (bound, flipped) = match coefficient {
-        1 => (-k, false),
-        -1 => (k, true),
-        _ => return None,
-    };
-    #[derive(Clone, Copy)]
-    enum Rel {
-        Lt,
-        Le,
-        Gt,
-        Ge,
-        Eq,
+    let (c, k) = (i128::from(*c), i128::from(d.constant_term()));
+    if c == 0 {
+        return None;
     }
-    // The relation of `d` to zero on this branch.
-    let rel = match (cmp, taken) {
-        (CmpOp::Lt, true) => Rel::Lt,
-        (CmpOp::Lt, false) => Rel::Ge,
-        (CmpOp::Le, true) => Rel::Le,
-        (CmpOp::Le, false) => Rel::Gt,
-        (CmpOp::Eq, true) | (CmpOp::Ne, false) => Rel::Eq,
-        (CmpOp::Eq, false) | (CmpOp::Ne, true) => return None,
-    };
-    let rel = match (rel, flipped) {
-        (r, false) | (r @ Rel::Eq, true) => r,
-        (Rel::Lt, true) => Rel::Gt,
-        (Rel::Le, true) => Rel::Ge,
-        (Rel::Gt, true) => Rel::Lt,
-        (Rel::Ge, true) => Rel::Le,
-    };
-    let (lo, hi) = match rel {
-        Rel::Lt => (i64::MIN, bound - 1),
-        Rel::Le => (i64::MIN, bound),
-        Rel::Gt => (bound + 1, i64::MAX),
-        Rel::Ge => (bound, i64::MAX),
-        Rel::Eq => (bound, bound),
-    };
+    // On this branch `lo <= c·s + k <= hi`.
+    let (lo, hi) = relation(cmp, taken)?;
+    let (lo, hi) = (lo.map(i128::from), hi.map(i128::from));
+    let floor = |a: i128| a.div_euclid(c) - i128::from(c < 0 && a.rem_euclid(c) != 0);
+    let ceil = |a: i128| -floor(-a);
+    let (lo, hi) = if c > 0 { (lo, hi) } else { (hi, lo) };
+    let clamp = |x: i128| x.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+    let lo = lo.map_or(i64::MIN, |b| clamp(ceil(b - k)));
+    let hi = hi.map_or(i64::MAX, |b| clamp(floor(b - k)));
     Some((*sym, lo, hi))
 }
 

@@ -135,8 +135,9 @@ impl Region {
     /// device can neither contract one operation's final product into the operation
     /// that reads it nor combine their constants: `(x + a) + b` into `x + (a + b)`, or
     /// a constant divisor into the multiply that follows. A scalar baked as a literal
-    /// makes such constants. Rounding keeps that true once [`Self::substitute`] joins
-    /// the operations.
+    /// makes such constants, and a function the device expands can cancel the one it
+    /// reads, as `log(exp(x))` into `x`. Rounding keeps that true once
+    /// [`Self::substitute`] joins the operations.
     pub fn round_results(&mut self) -> usize {
         fn round(term: Term, rounded: &mut usize) -> Term {
             match term {
@@ -144,7 +145,10 @@ impl Region {
                     op: BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div,
                     ..
                 }
-                | Term::Unary { op: UnaryOp::Recip, .. } => {
+                | Term::Unary {
+                    op: UnaryOp::Recip | UnaryOp::Exp | UnaryOp::Log | UnaryOp::Sqrt | UnaryOp::Sin | UnaryOp::Cos,
+                    ..
+                } => {
                     *rounded += 1;
                     Term::unary(UnaryOp::Round, term)
                 }
