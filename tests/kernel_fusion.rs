@@ -5,6 +5,8 @@
 #![cfg(feature = "gpu")]
 #![allow(clippy::too_many_arguments)]
 
+#[path = "common/settle.rs"]
+mod settle;
 #[path = "common/submission.rs"]
 mod submission;
 
@@ -326,8 +328,7 @@ fn gated_reference(enabled: bool) -> Vec<Vec<f32>> {
     vec![input, temporary, output]
 }
 
-/// Submit `scheme`, require every parcel to match `want` byte for byte, and let any
-/// specialization compile the submit started land before the next frame.
+/// Submit `scheme` and require every parcel to match `want` byte for byte.
 fn submit_and_check(scheme: &mut Scheme, parcels: &[Buffer], want: &[Vec<f32>], what: &str) -> anyhow::Result<()> {
     {
         let mut frame = scheme.submit()?;
@@ -338,6 +339,21 @@ fn submit_and_check(scheme: &mut Scheme, parcels: &[Buffer], want: &[Vec<f32>], 
                 "{what}: parcel {j} differs"
             );
         }
+    }
+    Ok(())
+}
+
+/// [`submit_and_check`] at least `min` frames, then until nothing is pending.
+fn check_until_settled(
+    scheme: &mut Scheme,
+    parcels: &[Buffer],
+    want: &[Vec<f32>],
+    min: u32,
+    what: &str,
+) -> anyhow::Result<()> {
+    let mut frames = settle::Frames::at_least(min);
+    while let Some(f) = frames.next(scheme.compiles_pending()) {
+        submit_and_check(scheme, parcels, want, &format!("{what} {f}"))?;
     }
     Ok(())
 }
@@ -612,10 +628,9 @@ fn main() {
                 scheme.set_automatic_fusion(false);
                 let node = fused.record(&mut scheme, "scale+damp", &gated(&k, &p))?.node();
 
-                // Frame 1 records; stable fused slots warm on frame 3 and promote on frame 11.
-                for f in 1..=11 {
-                    submit_and_check(&mut scheme, &p, &enabled, &format!("frame {f}"))?;
-                }
+                // Frame 1 records; stable fused slots warm on frame 3 and promote on frame 11
+                // or, if the compile has not landed by then, the first frame after it does.
+                check_until_settled(&mut scheme, &p, &enabled, 11, "frame")?;
                 let stats = scheme.replay_stats();
                 if predicts {
                     assert_eq!(stats.specialization_warms, 1, "one variant for the fused site");
@@ -636,9 +651,7 @@ fn main() {
                 assert_eq!(scheme.ir_node_count(), 1, "demotion keeps the dispatch fused");
 
                 // Left alone, the site re-earns a variant for the new facts.
-                for f in 1..=25 {
-                    submit_and_check(&mut scheme, &p, &disabled, &format!("post-demotion frame {f}"))?;
-                }
+                check_until_settled(&mut scheme, &p, &disabled, 25, "post-demotion frame")?;
                 if predicts {
                     assert!(scheme.node_is_specialized(node), "re-promoted with the gate off");
                     assert_eq!(scheme.replay_stats().specialization_demotions, 1);
@@ -739,11 +752,13 @@ fn main() {
                 let mut scheme = fusing(&ctx);
                 record_chain(&mut scheme, &k, &p)?;
 
-                // Frame 1 settles the structure, frame 2 compiles, frame 3 promotes.
+                // Frame 1 settles the structure and frame 2 starts the compile; frame 3, or
+                // the first frame after the compile lands, promotes.
                 for f in 1..=3 {
                     assert_eq!(scheme.executed_node_count(), 2, "frame {f} runs as recorded");
                     submit_and_check(&mut scheme, &p, &want, &format!("frame {f}"))?;
                 }
+                check_until_settled(&mut scheme, &p, &want, 0, "frame")?;
                 assert_eq!(scheme.executed_node_count(), 1);
                 let stats = scheme.replay_stats();
                 assert_eq!(stats.fusion_promotions, 1);
@@ -753,12 +768,13 @@ fn main() {
                 assert_eq!(report.regions[0].status, FusionRegionStatus::Promoted);
                 assert_eq!(report.regions[0].forwarded, 1);
 
-                for f in 4..=8 {
+                let clean = stats.clean_submits;
+                for f in 1..=5 {
                     submit_and_check(&mut scheme, &p, &want, &format!("fused frame {f}"))?;
                 }
                 let stats = scheme.replay_stats();
                 assert_eq!(stats.records, 2, "the promoted plan replays");
-                assert_eq!(stats.clean_submits, 6, "frame 2 and frames 4..=8");
+                assert_eq!(stats.clean_submits, clean + 5);
                 Ok(())
             }
         }),
@@ -781,7 +797,8 @@ fn main() {
                 drop(sibling.submit()?);
 
                 // Whether that compile is running, done, or was cached before, this scheme
-                // settles, plans and promotes on the same frames as a cold one.
+                // settles and plans on the same frames as a cold one, and the planning frame
+                // does not promote.
                 let p = buffers(&device, &[input_data(), sentinel(), sentinel()])?;
                 let mut scheme = fusing(&ctx);
                 record_chain(&mut scheme, &k, &p)?;
@@ -789,12 +806,13 @@ fn main() {
                     assert_eq!(scheme.executed_node_count(), 2, "frame {f} runs as recorded");
                     submit_and_check(&mut scheme, &p, &want, &format!("frame {f}"))?;
                 }
+                check_until_settled(&mut scheme, &p, &want, 0, "frame")?;
                 assert_eq!(scheme.executed_node_count(), 1);
                 let stats = scheme.replay_stats();
                 assert_eq!(stats.fusion_promotions, 1);
                 assert_eq!(stats.records, 2);
 
-                submit_and_check(&mut sibling, &sibling_p, &want, "sibling frame 3")?;
+                check_until_settled(&mut sibling, &sibling_p, &want, 1, "sibling frame")?;
                 assert_eq!(sibling.executed_node_count(), 1);
                 Ok(())
             }
@@ -813,9 +831,7 @@ fn main() {
                 let mut scheme = Scheme::new(&ctx);
                 scheme.set_automatic_fusion(true);
                 record_chain(&mut scheme, &k, &p)?;
-                for f in 1..=4 {
-                    submit_and_check(&mut scheme, &p, &want, &format!("frame {f}"))?;
-                }
+                check_until_settled(&mut scheme, &p, &want, 4, "frame")?;
                 let fuses = keeps_statements_apart(&device);
                 assert_eq!(scheme.executed_node_count(), 2 - fuses as usize);
                 let report = scheme.fusion_report();
@@ -868,9 +884,7 @@ fn main() {
                 let ctx = device.create_context()?;
                 let mut scheme = fusing(&ctx);
                 record_chain(&mut scheme, &k, &p)?;
-                for f in 1..=5 {
-                    submit_and_check(&mut scheme, &p, &want, &format!("frame {f}"))?;
-                }
+                check_until_settled(&mut scheme, &p, &want, 5, "frame")?;
                 assert_eq!(scheme.executed_node_count(), 2);
                 let stats = scheme.replay_stats();
                 assert_eq!(stats.fusion_compile_failures, 1);
@@ -900,9 +914,7 @@ fn main() {
                 let bias_node = record_chain(&mut scheme, &k, &p)?;
                 let mut want = chain_reference(1.0, false);
                 want.push(sentinel());
-                for f in 1..=3 {
-                    submit_and_check(&mut scheme, &p, &want, &format!("frame {f}"))?;
-                }
+                check_until_settled(&mut scheme, &p, &want, 3, "frame")?;
                 assert_eq!(scheme.executed_node_count(), 1);
 
                 // A constituent's scalar reaches the fused dispatch without dropping the plan.
@@ -985,9 +997,7 @@ fn main() {
                     2,
                     "unfused, the temporaries need storage"
                 );
-                for f in 2..=3 {
-                    submit_and_check(&mut scheme, &p, &want, &format!("frame {f}"))?;
-                }
+                check_until_settled(&mut scheme, &p, &want, 2, "frame")?;
                 assert_eq!(scheme.executed_node_count(), 1);
                 let report = scheme.fusion_report();
                 assert_eq!(report.regions[0].status, FusionRegionStatus::Promoted);
@@ -1027,9 +1037,7 @@ fn main() {
                     .over_1d(N)
                     .record(&mut scheme, "bias")?;
                 shift_k.invoke(&t, &p[2], N).over_1d(N).record(&mut scheme, "shift")?;
-                for f in 1..=5 {
-                    submit_and_check(&mut scheme, &p, &want, &format!("frame {f}"))?;
-                }
+                check_until_settled(&mut scheme, &p, &want, 5, "frame")?;
                 assert_eq!(scheme.executed_node_count(), 2);
                 let region = &scheme.fusion_report().regions[0];
                 assert_eq!((region.forwarded, region.elided), (1, 0));

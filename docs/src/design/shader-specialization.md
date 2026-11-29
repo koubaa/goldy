@@ -209,8 +209,8 @@ and that knowledge is not a prediction.
 
 A word that has not changed since the node's first submit is therefore **certain**. It
 needs no history, joins every bake target and counts as proven for promotion. A node
-whose words are all certain warms at its first submit and promotes on its second. Nobody
-annotates anything: a shader author cannot say
+whose words are all certain warms at its first submit and promotes as soon as the compile
+lands, usually on the second. Nobody annotates anything: a shader author cannot say
 "this is fixed" more reliably than the absence of `set_node_param` calls does. A change
 before the first submit is still part of recording and leaves the word certain.
 
@@ -278,9 +278,8 @@ the same shader with the same stable words each compile their own variant; the S
 cache and the driver's PSO cache make the second compile cheap, and device-level sharing is
 listed as a follow-up.
 
-A compile hands its variant to the sites holding it, and the scheme files it in the cache
-as they take it, or once it finishes after every site lost interest, so it is not dropped
-either way.
+Compile workers write into the cache directly, so a variant that finishes after its site
+lost interest still lands there rather than being dropped.
 
 The Slang bytecode disk cache already sits underneath both, keyed on post-transform source
 plus defines, so a cold process still avoids full recompiles.
@@ -338,29 +337,10 @@ fresh site against the universal fused pipeline. Other sites move to their execu
 with their history. Returning to the recorded graph reverses this, and the constituents
 start fresh.
 
-### When a variant swaps in
-
-A variant compiles on a worker thread while the submit that started it, and the caller's
-work around that submit, carry on. On Vulkan, DX12 and CUDA the compile runs without the
-backend lock, so a submit on another thread is not stuck behind one.
-
-The submit that swaps the variant in is fixed when the compile starts: the next submit, or
-the submit at which every changed slot it bakes has held for the promote threshold if that
-is later. That submit waits for the compile if it has not landed. A variant the cache
-already holds swaps in on the same submit as one that has to compile, and so does one
-another site is already compiling. A fast compile or a warm cache saves time, never a
-submit.
-
-So when a site promotes is a function of the scheme's submits and `set_node_param` calls,
-not of the machine. A caller submits as fast as it likes and reaches the steady state on
-the same submit on every run. Nothing it can do needs a wait or a sleep: the runtime waits
-where waiting is due, and only there. `Scheme::compiles_pending` reports whether a later
-submit will still swap something in; a loop that submits until it is `false` takes the
-same number of submits on every run.
-
-The alternative, swapping a variant in on whatever submit first finds its compile done,
-never blocks a submit but makes the steady state arrive at a time no caller can predict:
-a benchmark would have to poll, and a promotion could land inside its timed window.
+No submit waits for a compile, and on Vulkan, DX12 and CUDA the compile runs without the
+backend lock, so a submit on another thread is not stuck behind one. The flip side is that a
+short run measures the recorded dispatches. A benchmark that wants the steady state keeps
+submitting until `Scheme::compiles_pending` reports nothing outstanding.
 
 ### Stages
 
@@ -370,8 +350,9 @@ is separated from swapping, with different thresholds:
 | Stage | Entered when | Behaviour |
 |---|---|---|
 | Observing | After a demotion, or while a changed slot has not yet held long enough | Universal runs; held slots accumulate |
-| Warming | Bake target non-empty and not what is already promoted | Universal still runs; a variant baking the target compiles on a worker thread (or is taken from the cache) until its due submit: the next one, or the one at which every changed baked slot has held for the promote threshold |
-| Promoted | The due submit, which waits for the compile if it has not landed | Node rebound to the variant as a params-only re-record; the site keeps observing the slots it did not bake and may warm a *wider* variant |
+| Warming | Bake target non-empty and not what is already promoted | Universal still runs; a variant baking the target compiles on a worker thread (or is taken from the cache) |
+| Ready | The compile landed | Universal still runs until every changed baked slot has held for the promote threshold |
+| Promoted | Every baked slot certain or past the promote threshold | Node rebound to the variant as a params-only re-record; the site keeps observing the slots it did not bake and may warm a *wider* variant |
 | Pinned | Three failed compiles | Universal only; the site is never consulted again |
 
 A new site goes straight to Warming at its first submit, because every word it has is
@@ -382,14 +363,14 @@ slots that have changed. The two-submit warm threshold skips the common ping-pon
 where a value alternates every frame and no specialization would ever pay off. The
 ten-submit promotion threshold buys confidence that the new value is a scene property
 rather than a coincidence, and it usually gives the compile enough time to finish before
-the swap is due, so the due submit rarely waits.
+the swap is wanted.
 
 The predictor runs at the top of `Scheme::submit`, before dirtiness is read for recording,
 so a promotion is recorded by the very submit that decided it and the scheme is clean again
 afterwards. It never touches a node whose current words differ from the variant's baked
-words — a swap is only ever to a program that agrees with the frame. Sites that warm on
-the same submit with only certain words all swap in on the next one, as one params-only
-re-record.
+words — a swap is only ever to a program that agrees with the frame. Promotions land as
+their compiles do, so a scheme whose nodes warm together may still promote over two or
+three submits, each a params-only re-record.
 
 ### Demotion is mandatory, not optional
 

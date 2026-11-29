@@ -5,6 +5,8 @@
 
 #![cfg(all(feature = "gpu", feature = "tensor"))]
 
+#[path = "common/settle.rs"]
+mod settle;
 #[path = "common/submission.rs"]
 mod submission;
 
@@ -85,7 +87,7 @@ impl Twin {
     }
 
     /// Both schemes specialize their kernels, and a third unfused scheme keeps every
-    /// generic kernel; [`Self::settle`] waits for the variants.
+    /// generic kernel; [`Self::settle`] submits until the variants are swapped in.
     fn specialized(
         device: &Runtime,
         init: &[Init],
@@ -137,9 +139,15 @@ impl Twin {
         &self.runs[0].0
     }
 
-    /// Submit `frames` frames, comparing the initial and the allocated tensors.
+    fn pending(&self) -> bool {
+        self.runs.iter().any(|(scheme, _, _)| scheme.compiles_pending())
+    }
+
+    /// Submit `frames` frames, then until nothing is pending, comparing the initial and
+    /// the allocated tensors after each.
     fn frames(&mut self, frames: usize, what: &str) {
-        for frame in 1..=frames {
+        let mut paced = settle::Frames::at_least(frames as u32);
+        while let Some(frame) = paced.next(self.pending()) {
             let mut parcels: Vec<Vec<Vec<u8>>> = Vec::new();
             for run in 0..self.runs.len() {
                 self.pin(run);
@@ -164,9 +172,10 @@ impl Twin {
         }
     }
 
-    /// Submit `frames` frames without comparing.
+    /// Submit `frames` frames, then until nothing is pending, without comparing.
     fn submit(&mut self, frames: usize) {
-        for _ in 0..frames {
+        let mut paced = settle::Frames::at_least(frames as u32);
+        while paced.next(self.pending()).is_some() {
             for run in 0..self.runs.len() {
                 self.pin(run);
                 let scheme = &mut self.runs[run].0;
@@ -179,8 +188,8 @@ impl Twin {
     /// Submit until every specializing scheme runs its variants and nothing is left
     /// compiling.
     fn settle(&mut self) {
-        for _ in 0..16 {
-            self.submit(1);
+        let mut paced = settle::Frames::at_least(1);
+        loop {
             let settled = self
                 .runs
                 .iter()
@@ -188,11 +197,11 @@ impl Twin {
                 .all(|((scheme, _, _), &specializes)| {
                     !scheme.compiles_pending() && (!specializes || scheme.replay_stats().specialization_promotions > 0)
                 });
-            if settled {
+            if paced.next(!settled).is_none() {
                 return;
             }
+            self.submit(1);
         }
-        panic!("specialization did not settle");
     }
 
     /// Set user slot `slot` of returned node `node` in both schemes.
@@ -915,7 +924,8 @@ fn matrix_product_on_matrix_units_when_rounding_is_admitted() {
     };
     let (exact, rounded) = (product(|x| x), product(round_f16));
     let mut fused_frames = 0;
-    for frame in 1..=4 {
+    let mut frames = settle::Frames::at_least(4);
+    while let Some(frame) = frames.next(scheme.compiles_pending()) {
         let mut sub = scheme.submit().expect("submit");
         let got: Vec<Vec<f32>> = t[2..]
             .iter()
@@ -959,9 +969,7 @@ fn matrix_product_on_matrix_units_when_rounding_is_admitted() {
     // Exact contractions again: the region replans onto the exact schedule, or, for a
     // library product, runs as recorded.
     scheme.set_contraction_precision(ContractionPrecision::Exact);
-    for _ in 0..4 {
-        drop(scheme.submit().expect("submit"));
-    }
+    settle::settle(&mut scheme, 4);
     if library_gemm(&device) {
         assert!(scheme.fusion_report().regions.is_empty());
         assert_eq!(scheme.executed_node_count(), 2);
@@ -1000,9 +1008,7 @@ fn a_product_the_library_runs_faster_stays_with_it() {
     ];
     let t = tensors(&device, &init);
     let (_relu, _) = gemm_relu(&mut kernels.recorder(&mut scheme), &t).expect("record");
-    for _ in 0..3 {
-        drop(scheme.submit().expect("submit"));
-    }
+    settle::settle(&mut scheme, 3);
     // One tile a subgroup on matrix units is far slower than the library at this size,
     // which saving the epilogue's dispatch does not repay.
     assert!(
@@ -1018,9 +1024,7 @@ fn a_product_the_library_runs_faster_stays_with_it() {
     let mut model = scheme.fusion_cost_model();
     model.matrix_macs_per_ns = model.library_macs_per_ns;
     scheme.set_fusion_cost_model(model);
-    for _ in 0..3 {
-        drop(scheme.submit().expect("submit"));
-    }
+    settle::settle(&mut scheme, 3);
     assert_one_semantic_region(&scheme, 2);
 }
 
@@ -1402,15 +1406,14 @@ fn unit_init() -> Vec<Init> {
     described_init().into_iter().take(6).collect()
 }
 
-/// Submit until `scheme` runs a promoted region.
+/// Submit until `scheme` settles, which must leave it running a promoted region.
 fn promote(scheme: &mut Scheme) {
-    for _ in 0..24 {
-        drop(scheme.submit().expect("submit"));
-        if scheme.executed_node_count() < scheme.ir_node_count() {
-            return;
-        }
-    }
-    panic!("fusion did not promote: {:?}", scheme.fusion_report());
+    settle::settle(scheme, 1);
+    assert!(
+        scheme.executed_node_count() < scheme.ir_node_count(),
+        "fusion did not promote: {:?}",
+        scheme.fusion_report()
+    );
 }
 
 /// `z`, as [`ShiftedProductUnit::record`] computes it from `t`.
@@ -1545,18 +1548,12 @@ fn turning_fusion_off_after_promotion_resubmits() {
         scaled
     };
     let _keep = scaled;
-    let mut promoted = false;
-    for _ in 0..24 {
-        drop(scheme.submit().expect("submit"));
-        promoted = scheme
-            .fusion_report()
-            .regions
-            .iter()
-            .any(|region| region.status == FusionRegionStatus::Promoted);
-        if promoted {
-            break;
-        }
-    }
+    settle::settle(&mut scheme, 1);
+    let promoted = scheme
+        .fusion_report()
+        .regions
+        .iter()
+        .any(|region| region.status == FusionRegionStatus::Promoted);
     assert!(promoted, "fusion did not promote");
     scheme.set_automatic_fusion(false);
     let mut sub = scheme.submit().expect("submit after fusion off");
@@ -1611,17 +1608,7 @@ fn fused_program_cache_is_keyed_by_arithmetic_policy() {
         schemes.push((scheme, scaled, a, b, out));
     }
     for (scheme, _, _, _, _) in &mut schemes {
-        for _ in 0..24 {
-            drop(scheme.submit().expect("submit"));
-            if scheme
-                .fusion_report()
-                .regions
-                .iter()
-                .any(|region| region.status == FusionRegionStatus::Promoted)
-            {
-                break;
-            }
-        }
+        settle::settle(scheme, 1);
     }
     assert!(
         schemes.iter().all(|(scheme, _, _, _, _)| {

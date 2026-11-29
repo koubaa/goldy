@@ -2,6 +2,8 @@
 
 #![cfg(all(feature = "gpu", feature = "tensor"))]
 
+#[path = "common/settle.rs"]
+mod settle;
 #[path = "common/submission.rs"]
 mod submission;
 
@@ -39,18 +41,7 @@ fn read_f32(scheme: &mut Scheme, buf: &goldy::Buffer) -> Vec<f32> {
 }
 
 fn settle_fusion(scheme: &mut Scheme) {
-    for _ in 0..16 {
-        drop(scheme.submit().expect("submit"));
-        let compiling = scheme
-            .fusion_report()
-            .regions
-            .iter()
-            .any(|region| matches!(region.status, goldy::FusionRegionStatus::Compiling));
-        if scheme.replay_stats().clean_submits > 0 && !scheme.compiles_pending() && !compiling {
-            return;
-        }
-    }
-    panic!("fusion did not settle: {:?}", scheme.fusion_report());
+    settle::settle(scheme, 1);
 }
 
 fn values(n: usize, salt: usize) -> Vec<f32> {

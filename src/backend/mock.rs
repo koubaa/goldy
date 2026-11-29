@@ -78,8 +78,6 @@ pub(crate) struct MockBackend {
     pub specialized_shader_creates: usize,
     /// When true, shader creates that carry a `_GOLDY_SPEC_*` define fail (predictor pinning tests).
     pub fail_specialized_shader_creates: bool,
-    /// How long every shader create takes, as a slow device compiler would.
-    pub shader_create_delay: std::time::Duration,
     /// Count of `wait_until` calls (for verifying no CPU waits in unified paths)
     pub wait_until_count: usize,
     /// Count of withdraw staging staging buffer allocations
@@ -306,7 +304,6 @@ impl MockBackend {
             fp_contraction: crate::FpContraction::Never,
             specialized_shader_creates: 0,
             fail_specialized_shader_creates: false,
-            shader_create_delay: std::time::Duration::ZERO,
             device_retired_floor: HashMap::new(),
             #[cfg(feature = "graphics")]
             surface_pending_acquire: HashMap::new(),
@@ -1170,7 +1167,6 @@ impl GpuBackend for MockBackend {
         if !self.devices.contains_key(&device) {
             anyhow::bail!("Invalid device handle");
         }
-        std::thread::sleep(self.shader_create_delay);
         if _defines.iter().any(|(k, _)| k.starts_with("_GOLDY_SPEC_")) {
             self.specialized_shader_creates += 1;
             if self.fail_specialized_shader_creates {

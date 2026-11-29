@@ -13,12 +13,6 @@
 //! `set_node_param` demotes the node back to its universal pipeline the moment a baked
 //! word changes. Each submit steps only the sites with something to decide.
 //!
-//! Variants compile on worker threads, but the submit that swaps one in is fixed when the
-//! compile starts: the next submit, or the one at which its changed slots have held for the
-//! promote threshold if that is later. That submit waits for the compile if it has not
-//! landed, so when a site promotes depends on the scheme's submits and `set_node_param`
-//! calls, never on how fast a compile runs or whether the cache already held the variant.
-//!
 //! Nothing here changes what a dispatch computes. The universal pipeline reads every scalar
 //! from the push-constant word; a variant reads the baked ones as literals through
 //! [`scalar_specialization_macro`]. Both have the same binding layout on every backend
@@ -34,7 +28,7 @@ use crate::task_graph::{GraphIR, NodeKind};
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 
 /// Thresholds the predictor runs on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -181,36 +175,17 @@ struct CompileJob {
     /// `None` while running, then the compiled variant. Sites take it from here rather than
     /// from the cache, which may have evicted it by the time they look.
     outcome: Mutex<Option<Result<Arc<ComputePipeline>, String>>>,
-    /// Signalled once `outcome` is set.
-    landed: Condvar,
     /// Whether the variant has been filed in the scheme's cache.
     filed: AtomicBool,
 }
 
-/// A site's hold on a [`CompileJob`], and the submit at which the site takes its outcome.
+/// A site's hold on a [`CompileJob`].
 struct WarmJob {
     baked: BakedSlots,
     job: Arc<CompileJob>,
-    due: u64,
 }
 
 impl CompileJob {
-    fn new(key: VariantKey, baked: BakedSlots, outcome: Option<Result<Arc<ComputePipeline>, String>>) -> Self {
-        Self {
-            key,
-            baked,
-            holders: AtomicUsize::new(1),
-            filed: AtomicBool::new(outcome.is_some()),
-            outcome: Mutex::new(outcome),
-            landed: Condvar::new(),
-        }
-    }
-
-    fn land(&self, outcome: Result<Arc<ComputePipeline>, String>) {
-        *self.outcome.lock().unwrap() = Some(outcome);
-        self.landed.notify_all();
-    }
-
     /// File the compiled variant in `variants`, once.
     fn file(&self, variants: &mut VariantCache, pipeline: &Arc<ComputePipeline>) {
         if !self.filed.swap(true, Ordering::AcqRel) {
@@ -221,26 +196,18 @@ impl CompileJob {
 
 impl WarmJob {
     /// Hold `job` too, unless every holder has already let it go.
-    fn attach(job: &Arc<CompileJob>, due: u64) -> Option<Self> {
+    fn attach(job: &Arc<CompileJob>) -> Option<Self> {
         job.holders
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n > 0).then_some(n + 1))
             .ok()?;
         Some(Self {
             baked: job.baked.clone(),
             job: Arc::clone(job),
-            due,
         })
     }
 
-    /// The compile's outcome, waiting for it to land.
-    fn wait(&self) -> Result<Arc<ComputePipeline>, String> {
-        let mut outcome = self.job.outcome.lock().unwrap();
-        loop {
-            if let Some(outcome) = &*outcome {
-                return outcome.clone();
-            }
-            outcome = self.job.landed.wait(outcome).unwrap();
-        }
+    fn poll(&self) -> Option<Result<Arc<ComputePipeline>, String>> {
+        self.job.outcome.lock().unwrap().clone()
     }
 }
 
@@ -252,7 +219,7 @@ impl Drop for WarmJob {
     }
 }
 
-/// A compiled variant a site has swapped in.
+/// A compiled variant a site is holding but has not swapped in yet.
 struct Candidate {
     baked: BakedSlots,
     pipeline: Arc<ComputePipeline>,
@@ -288,6 +255,7 @@ pub(crate) struct SitePredictor {
     failures: u32,
     pinned: bool,
     promoted: Option<Candidate>,
+    ready: Option<Candidate>,
     job: Option<WarmJob>,
 }
 
@@ -317,6 +285,7 @@ impl SitePredictor {
             failures: 0,
             pinned: false,
             promoted: None,
+            ready: None,
             job: None,
         }
     }
@@ -380,15 +349,11 @@ impl SitePredictor {
         target
     }
 
-    /// The first submit at which every baked slot is certain or has held its word for
-    /// `threshold` submits.
-    fn proven_at(&self, baked: &[(u32, u32)], threshold: u32) -> u64 {
+    /// Whether every baked slot is certain or has held its word for `threshold` submits.
+    fn all_baked_proven(&self, baked: &[(u32, u32)], now: u64, threshold: u32) -> bool {
         baked
             .iter()
-            .filter(|&&(s, _)| !self.is_certain(s))
-            .map(|&(s, _)| self.held_since[s as usize] + u64::from(threshold))
-            .max()
-            .unwrap_or(0)
+            .all(|&(s, _)| self.is_certain(s) || self.held(s as usize, now) >= u64::from(threshold))
     }
 
     fn burn_slot(&mut self, slot: usize, policy: &SpecializationPolicy) {
@@ -419,12 +384,22 @@ impl SitePredictor {
 
     /// The submit at which this site next has something to decide with no event in between,
     /// or `None` if it has nothing to decide until a word changes.
-    fn next_wake(&self) -> Option<u64> {
+    fn next_wake(&self, now: u64, policy: &SpecializationPolicy) -> Option<u64> {
         if self.pinned {
             return None;
         }
-        if let Some(job) = &self.job {
-            return Some(job.due);
+        if self.job.is_some() {
+            return Some(now + 1);
+        }
+        if let Some(c) = &self.ready {
+            // Every baked slot must reach the promote threshold.
+            return c
+                .baked
+                .iter()
+                .filter(|&&(s, _)| !self.is_certain(s))
+                .map(|&(s, _)| self.held_since[s as usize] + u64::from(policy.promote_after))
+                .max()
+                .or(Some(now + 1));
         }
         // The target widens when the first unbaked changed slot reaches its threshold.
         let baked = self.promoted.as_ref().map(|c| c.baked.as_slice()).unwrap_or(&[]);
@@ -624,6 +599,18 @@ impl SchemePredictor {
             site.job.take();
             burned = true;
         }
+        if site
+            .ready
+            .as_ref()
+            .is_some_and(|c| c.baked.iter().any(|&(s, _)| s == slot_id))
+        {
+            let dropped = site.ready.take().expect("checked");
+            self.retiring
+                .back_mut()
+                .expect("two generations")
+                .push(dropped.pipeline);
+            burned = true;
+        }
         let mut rebind = None;
         if site
             .promoted
@@ -735,7 +722,7 @@ impl SchemePredictor {
                 *pipeline = handle;
                 rebound = true;
             }
-            if let Some(at) = site.next_wake() {
+            if let Some(at) = site.next_wake(now, &policy) {
                 self.wake.push(Reverse((at.max(now + 1), node)));
             }
         }
@@ -748,9 +735,9 @@ impl SchemePredictor {
         self.retiring.push_back(Vec::new());
     }
 
-    /// Whether a site holds a variant that a later submit will swap in.
+    /// Whether a site has a compile in flight or a compiled variant awaiting promotion.
     pub(crate) fn has_pending(&self) -> bool {
-        self.sites.values().any(|s| s.job.is_some())
+        self.sites.values().any(|s| s.job.is_some() || s.ready.is_some())
     }
 
     fn join_workers(&mut self) {
@@ -809,6 +796,9 @@ impl SchemePredictor {
         let mut rebound = false;
         for (&node, site) in self.sites.iter_mut() {
             site.job.take();
+            if let Some(c) = site.ready.take() {
+                self.retiring.back_mut().expect("two generations").push(c.pipeline);
+            }
             if let Some(c) = site.promoted.take() {
                 self.retiring.back_mut().expect("two generations").push(c.pipeline);
                 if let Some(NodeKind::Dispatch { pipeline, .. }) = ir.nodes.get_mut(node as usize).map(|n| &mut n.kind)
@@ -825,8 +815,12 @@ impl SchemePredictor {
 
     fn retire_site(&mut self, mut site: SitePredictor) {
         site.job.take();
+        let gen = self.retiring.back_mut().expect("two generations");
+        if let Some(c) = site.ready.take() {
+            gen.push(c.pipeline);
+        }
         if let Some(c) = site.promoted.take() {
-            self.retiring.back_mut().expect("two generations").push(c.pipeline);
+            gen.push(c.pipeline);
         }
     }
 
@@ -860,6 +854,11 @@ impl SchemePredictor {
                 site.job.take();
                 burned = true;
             }
+            if site.ready.as_ref().is_some_and(|c| bakes(&c.baked)) {
+                let c = site.ready.take().expect("checked");
+                retiring.back_mut().expect("two generations").push(c.pipeline);
+                burned = true;
+            }
             if site.promoted.as_ref().is_some_and(|c| bakes(&c.baked)) {
                 let c = site.promoted.take().expect("checked");
                 retiring.back_mut().expect("two generations").push(c.pipeline);
@@ -875,30 +874,16 @@ impl SchemePredictor {
             return NodeChange::Bind(site.universal);
         }
 
-        // Swap in the variant due this submit, waiting for its compile if it has not landed.
-        // Every slot it bakes has proven itself by then.
-        if site.job.as_ref().is_some_and(|j| j.due <= now) {
+        // Collect a finished compile.
+        if let Some(outcome) = site.job.as_ref().and_then(WarmJob::poll) {
             let job = site.job.take().expect("checked");
-            match job.wait() {
+            match outcome {
                 Ok(pipeline) => {
                     job.job.file(variants, &pipeline);
-                    if let Some(prev) = site.promoted.take() {
-                        retiring.back_mut().expect("two generations").push(prev.pipeline);
-                    }
-                    let handle = pipeline.handle;
-                    events.promotions += 1;
-                    tracing::debug!(
-                        node,
-                        label = %site.label,
-                        kernel = %site.kernel(),
-                        baked = %site.describe(&job.baked),
-                        "specialization: promoted"
-                    );
-                    site.promoted = Some(Candidate {
+                    site.ready = Some(Candidate {
                         baked: job.baked.clone(),
                         pipeline,
                     });
-                    return NodeChange::Bind(handle);
                 }
                 Err(err) => {
                     site.failures += 1;
@@ -924,52 +909,69 @@ impl SchemePredictor {
             }
         }
 
-        // Nothing in flight: decide whether to warm a (wider) variant. It is swapped in on the
-        // next submit at the earliest, or once its changed slots have held for the promote
-        // threshold, whether it compiles, joins another site's compile, or is cached: a warm
-        // cache saves the compile, not a submit.
-        if site.job.is_none() {
+        // Promote a ready variant once every baked slot has proven itself.
+        if site
+            .ready
+            .as_ref()
+            .is_some_and(|c| site.all_baked_proven(&c.baked, now, policy.promote_after))
+        {
+            let next = site.ready.take().expect("checked");
+            if let Some(prev) = site.promoted.take() {
+                retiring.back_mut().expect("two generations").push(prev.pipeline);
+            }
+            let handle = next.pipeline.handle;
+            events.promotions += 1;
+            tracing::debug!(
+                node,
+                label = %site.label,
+                kernel = %site.kernel(),
+                baked = %site.describe(&next.baked),
+                "specialization: promoted"
+            );
+            site.promoted = Some(next);
+            return NodeChange::Bind(handle);
+        }
+
+        // Nothing in flight: decide whether to warm a (wider) variant.
+        if site.job.is_none() && site.ready.is_none() {
             let target = site.bake_target(now);
             let already = site.promoted.as_ref().map(|c| c.baked.as_slice()).unwrap_or(&[]);
             if !target.is_empty() && target != already {
-                let due = (now + 1).max(site.proven_at(&target, policy.promote_after));
-                let key = site.variant_key();
-                let (job, action) = match variants.get(key, &target) {
-                    Some(pipeline) => (
-                        WarmJob {
-                            baked: target.clone(),
-                            job: Arc::new(CompileJob::new(key, target, Some(Ok(pipeline)))),
-                            due,
-                        },
-                        "specialization: warming from the cache",
-                    ),
+                let cached = variants.get(site.variant_key(), &target);
+                match cached {
+                    Some(pipeline) => {
+                        site.ready = Some(Candidate {
+                            baked: target,
+                            pipeline,
+                        });
+                    }
                     None => {
+                        let key = site.variant_key();
                         // Joining whether or not the compile has finished keeps the site's path
                         // independent of compile timing.
                         let joined = inflight
                             .iter()
                             .find(|j| j.key == key && j.baked == target)
-                            .and_then(|j| WarmJob::attach(j, due));
-                        match joined {
+                            .and_then(WarmJob::attach);
+                        let (job, action) = match joined {
                             Some(job) => (job, "specialization: joining in-flight compile"),
                             None => {
                                 events.warms += 1;
-                                let job = spawn_compile(device, site, target, due, workers);
+                                let job = spawn_compile(device, site, target, workers);
                                 inflight.push(Arc::clone(&job.job));
                                 (job, "specialization: warming")
                             }
-                        }
+                        };
+                        tracing::debug!(
+                            node,
+                            label = %site.label,
+                            kernel = %site.kernel(),
+                            baked = %site.describe(&job.baked),
+                            "{action}"
+                        );
+                        site.job = Some(job);
                     }
-                };
-                tracing::debug!(
-                    node,
-                    label = %site.label,
-                    kernel = %site.kernel(),
-                    baked = %site.describe(&job.baked),
-                    due,
-                    "{action}"
-                );
-                site.job = Some(job);
+                }
             }
         }
         NodeChange::None
@@ -981,10 +983,15 @@ fn spawn_compile(
     device: &Runtime,
     site: &SitePredictor,
     baked: BakedSlots,
-    due: u64,
     workers: &mut Vec<std::thread::JoinHandle<()>>,
 ) -> WarmJob {
-    let job = Arc::new(CompileJob::new(site.variant_key(), baked.clone(), None));
+    let job = Arc::new(CompileJob {
+        key: site.variant_key(),
+        baked: baked.clone(),
+        holders: AtomicUsize::new(1),
+        outcome: Mutex::new(None),
+        filed: AtomicBool::new(false),
+    });
 
     let device = device.clone();
     let provenance = Arc::clone(&site.provenance);
@@ -992,30 +999,37 @@ fn spawn_compile(
     let label = site.label.clone();
     let worker_job = Arc::clone(&job);
 
-    let thread = std::thread::Builder::new()
-        .name("goldy-specialize".into())
-        .spawn(move || {
-            let job = worker_job;
-            // A site's due submit waits for this outcome, so even a panic must land one.
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                compile_variant(&device, &provenance, &entry, &label, &job.baked, &job.holders)
-            }));
-            let outcome = match result {
-                Ok(Ok(Some(pipeline))) => Ok(Arc::new(pipeline)),
-                // Abandoned before it did any work: nobody polls it, nothing to cache.
-                Ok(Ok(None)) => Err("abandoned before it started".into()),
-                Ok(Err(err)) => Err(err),
-                Err(_) => Err("specialization worker panicked".into()),
-            };
-            job.land(outcome);
-        });
-
-    match thread {
-        Ok(handle) => workers.push(handle),
-        Err(err) => job.land(Err(format!("spawn specialization worker: {err}"))),
+    #[cfg(test)]
+    let inline = device.compiles_inline();
+    let work = move || {
+        let job = worker_job;
+        #[cfg(test)]
+        device.pass_compile_gate();
+        // A site polls until an outcome lands, so even a panic must land one.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            compile_variant(&device, &provenance, &entry, &label, &job.baked, &job.holders)
+        }));
+        let outcome = match result {
+            Ok(Ok(Some(pipeline))) => Ok(Arc::new(pipeline)),
+            // Abandoned before it did any work: nobody polls it, nothing to cache.
+            Ok(Ok(None)) => Err("abandoned before it started".into()),
+            Ok(Err(err)) => Err(err),
+            Err(_) => Err("specialization worker panicked".into()),
+        };
+        *job.outcome.lock().unwrap() = Some(outcome);
+    };
+    #[cfg(test)]
+    if inline {
+        work();
+        return WarmJob { baked, job };
     }
 
-    WarmJob { baked, job, due }
+    match std::thread::Builder::new().name("goldy-specialize".into()).spawn(work) {
+        Ok(handle) => workers.push(handle),
+        Err(err) => *job.outcome.lock().unwrap() = Some(Err(format!("spawn specialization worker: {err}"))),
+    }
+
+    WarmJob { baked, job }
 }
 
 /// `Ok(None)` when every holder let go before the compile started.
@@ -1103,7 +1117,7 @@ mod tests {
         // Recorded words and layout facts bake at the first submit, already proven.
         let all = vec![(0, 7), (1, 9), (numel, 4096)];
         assert_eq!(site.bake_target(1), all);
-        assert_eq!(site.proven_at(&all, policy.promote_after), 0);
+        assert!(site.all_baked_proven(&all, 1, policy.promote_after));
 
         // A change before the first submit is still recording.
         assert!(site.set_word(1, 8, 1));
@@ -1115,10 +1129,11 @@ mod tests {
         assert!(!site.set_word(1, 4, 6), "same word is not a change");
         assert!(!site.is_certain(1));
         assert_eq!(site.bake_target(5), vec![(0, 7), (numel, 4096)]);
-        assert_eq!(site.next_wake(), Some(5 + warm));
+        assert_eq!(site.next_wake(5, &policy), Some(5 + warm));
         assert_eq!(site.bake_target(5 + warm), vec![(0, 7), (1, 4), (numel, 4096)]);
         let widened = [(0, 7), (1, 4)];
-        assert_eq!(site.proven_at(&widened, policy.promote_after), 5 + promote);
+        assert!(!site.all_baked_proven(&widened, 5 + warm, policy.promote_after));
+        assert!(site.all_baked_proven(&widened, 5 + promote, policy.promote_after));
 
         site.burn_slot(1, &policy);
         assert_eq!(site.bake_threshold[1], policy.promote_after);
@@ -1160,21 +1175,20 @@ mod tests {
             capacity: 4,
         };
         let mut workers = Vec::new();
-        let first = spawn_compile(&dev, &site, vec![(0, 7)], 2, &mut workers);
-        let second = WarmJob::attach(&first.job, 3).expect("first still holds the compile");
+        let first = spawn_compile(&dev, &site, vec![(0, 7)], &mut workers);
+        let second = WarmJob::attach(&first.job).expect("first still holds the compile");
         assert!(Arc::ptr_eq(&first.job, &second.job));
-        assert_eq!((first.due, second.due), (2, 3), "each holder keeps its own due submit");
         assert_eq!(first.job.holders.load(Ordering::Acquire), 2);
         drop(first);
         assert_eq!(second.job.holders.load(Ordering::Acquire), 1);
-        let pipeline = second.wait().expect("compile succeeded");
         workers.pop().expect("worker spawned").join().unwrap();
+        let pipeline = second.poll().expect("compile finished").expect("compile succeeded");
         assert_eq!(variants.len(), 0, "the scheme files variants, not the worker");
         second.job.file(&mut variants, &pipeline);
         second.job.file(&mut variants, &pipeline);
         assert_eq!(variants.len(), 1);
         let job = Arc::clone(&second.job);
         drop(second);
-        assert!(WarmJob::attach(&job, 4).is_none(), "nobody holds it any more");
+        assert!(WarmJob::attach(&job).is_none(), "nobody holds it any more");
     }
 }

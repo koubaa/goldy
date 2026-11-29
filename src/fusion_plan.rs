@@ -9,13 +9,11 @@
 //! never rewritten.
 //!
 //! Planning waits until the recorded structure has survived one submit, so one-shot
-//! schemes compile nothing. The planning submit runs the recorded IR while fused
-//! pipelines compile on worker threads; the next submit promotes the plan in one step,
-//! waiting for any compile that has not landed, and leaves regions whose compile failed
-//! unfused. So a scheme promotes on the same submit however fast its compiles run and
-//! whatever its siblings compiled. Any structural change drops the plan; compiled fused
-//! pipelines stay cached by [`KernelId`], so the same regions re-promote without
-//! compiling again.
+//! schemes compile nothing. Fused pipelines compile on worker threads while the scheme
+//! keeps submitting the recorded IR; the plan is promoted in one step once every
+//! compile it needs has finished, leaving regions whose compile failed unfused. Any
+//! structural change drops the plan; compiled fused pipelines stay cached by
+//! [`KernelId`], so the same regions re-promote without compiling again.
 //!
 //! A region whose fused dispatch forwards a scheme-local temporary ([`crate::Temporary`])
 //! that no node outside the region binds elides it: the temporary lives only in
@@ -56,7 +54,7 @@ use goldy_shader_ir::algebra::{ContractionPrecision, FpContraction, Target};
 use goldy_shader_ir::{FusedDefinition, FusionRejection, KernelDef, KernelId};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 
 /// Whether records of `def` carry a kernel site: a retained definition, no tensor formals.
 pub(crate) fn fusable_kernel(def: &KernelDef) -> bool {
@@ -481,11 +479,10 @@ pub(crate) struct Compiles {
     started: u64,
 }
 
-/// [`Compiles`] behind its lock, with a signal for each compile that lands.
+/// [`Compiles`] behind its lock.
 #[derive(Default)]
 pub(crate) struct CompileCache {
     compiles: Mutex<Compiles>,
-    landed: Condvar,
 }
 
 impl CompileCache {
@@ -493,21 +490,11 @@ impl CompileCache {
         self.compiles.lock().unwrap()
     }
 
-    /// Record `outcome` for `id` and wake every scheme waiting on a compile.
+    /// Record `outcome` for `id`.
     fn land(&self, id: KernelId, outcome: Compiled) {
         let mut compiles = self.lock();
         compiles.running.remove(&id);
         compiles.done.insert(id, outcome);
-        self.landed.notify_all();
-    }
-
-    /// Block until no id in `ids` is compiling, whichever scheme started it.
-    fn wait_for(&self, ids: impl Iterator<Item = KernelId> + Clone) -> std::sync::MutexGuard<'_, Compiles> {
-        let mut compiles = self.lock();
-        while ids.clone().any(|id| compiles.running.contains(&id)) {
-            compiles = self.landed.wait(compiles).unwrap();
-        }
-        compiles
     }
 }
 
@@ -657,9 +644,10 @@ impl FusionPlanner {
         }
     }
 
-    /// Whether planned regions are compiling and not yet promoted.
-    pub(crate) fn is_compiling(&self) -> bool {
-        self.phase == Phase::Compiling
+    /// Whether a later submit may still plan or promote with no structural change in
+    /// between: the plan is not made yet, or its compiles have not all landed.
+    pub(crate) fn is_settling(&self) -> bool {
+        self.phase != Phase::Settled
     }
 
     fn join_workers(&mut self) {
@@ -671,10 +659,10 @@ impl FusionPlanner {
     /// Advance planning at the top of a submit. Returns a plan for the scheme to promote.
     ///
     /// The submit that plans never promotes, even when every region is already in the
-    /// runtime's cache. The next submit promotes, waiting for every region to compile,
-    /// whichever scheme compiles it. A warm cache saves the compile, not a frame, and a
-    /// slow compile costs time, not a frame, so when a scheme promotes does not depend on
-    /// what its siblings compiled first or on how fast the device compiles.
+    /// runtime's cache: the plan promotes on the first later submit at which all its
+    /// regions have compiled, whichever scheme compiled them. A warm cache saves the
+    /// compile, not a frame, so when a scheme promotes does not depend on what its
+    /// siblings compiled first.
     ///
     /// `temporaries` lists every recorded binding of a scheme-local temporary.
     pub(crate) fn step(
@@ -700,23 +688,18 @@ impl FusionPlanner {
         if self.phase != Phase::Compiling {
             return None;
         }
-        let compiling = self
-            .regions
-            .iter()
-            .map(|r| r.id)
-            .filter(|id| !self.faulted.contains_key(id));
         let outcomes: Vec<Compiled> = {
-            let compiles = self.compiles.wait_for(compiling);
-            self.regions
-                .iter()
-                .map(|region| {
-                    self.faulted
-                        .get(&region.id)
-                        .or_else(|| compiles.done.get(&region.id))
-                        .cloned()
-                        .unwrap_or_else(|| Err("fused compile was never started".to_string()))
-                })
-                .collect()
+            let compiles = self.compiles.lock();
+            let mut outcomes = Vec::with_capacity(self.regions.len());
+            for region in &self.regions {
+                let outcome = self
+                    .faulted
+                    .get(&region.id)
+                    .cloned()
+                    .or_else(|| compiles.done.get(&region.id).cloned());
+                outcomes.push(outcome?);
+            }
+            outcomes
         };
         self.phase = Phase::Settled;
         self.workers.retain(|w| !w.is_finished());
@@ -1053,6 +1036,8 @@ impl FusionPlanner {
         taken
     }
 
+    /// Starts a compile for each region without a cached outcome; returns whether it
+    /// started any. The submit that starts one runs unfused however fast it finishes.
     /// Start a compile for every region neither cached nor compiling on this runtime.
     fn request_compiles(&mut self, device: &Runtime) {
         let fault = crate::validation_env::fusion_compile_fault();
@@ -1084,9 +1069,13 @@ impl FusionPlanner {
             let compiles = Arc::clone(&self.compiles);
             let id = region.id;
             let policy = self.arithmetic;
-            let spawned = std::thread::Builder::new().name("goldy-fuse".into()).spawn(move || {
-                // Every scheme planning this region waits for its outcome, so even a panic
-                // must land one.
+            #[cfg(test)]
+            let inline = device.compiles_inline();
+            let work = move || {
+                #[cfg(test)]
+                device.pass_compile_gate();
+                // Every scheme planning this region polls until an outcome lands, so even a
+                // panic must land one.
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     program
                         .compile(&device, id, policy)
@@ -1095,7 +1084,13 @@ impl FusionPlanner {
                 }))
                 .unwrap_or_else(|_| Err("fused compile panicked".to_string()));
                 compiles.land(id, outcome);
-            });
+            };
+            #[cfg(test)]
+            if inline {
+                work();
+                continue;
+            }
+            let spawned = std::thread::Builder::new().name("goldy-fuse".into()).spawn(work);
             match spawned {
                 Ok(worker) => self.workers.push(worker),
                 Err(err) => self.compiles.land(id, Err(format!("spawn fusion worker: {err}"))),

@@ -352,6 +352,8 @@ impl Adapter {
                 validation,
                 compute_partition_split,
                 storage_binding_range,
+                #[cfg(test)]
+                compile_gate: Arc::default(),
             }),
         })
     }
@@ -659,6 +661,43 @@ pub(crate) struct DeviceInner {
     compute_partition_split: ComputePartitionSplit,
     /// Bytes one storage binding addresses on this runtime. See [`Runtime::storage_binding_range`].
     storage_binding_range: u64,
+    #[cfg(test)]
+    compile_gate: Arc<CompileGate>,
+}
+
+/// How this runtime runs its background compiles (specialized variants, fused kernels)
+/// in tests.
+#[cfg(test)]
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum CompileMode {
+    /// On worker threads, as outside tests.
+    #[default]
+    Background,
+    /// On worker threads that wait to start until the [`CompileHold`] drops, so a test can
+    /// submit while compiles are outstanding however fast they would run.
+    Held,
+    /// To completion inside the submit that starts them, so a test of what the predictor
+    /// or planner decides on each submit does not depend on compile timing.
+    Inline,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct CompileGate {
+    mode: Mutex<CompileMode>,
+    released: std::sync::Condvar,
+}
+
+/// Releases a [`CompileGate`] held by [`Runtime::hold_compiles`] when dropped.
+#[cfg(test)]
+pub(crate) struct CompileHold(Arc<CompileGate>);
+
+#[cfg(test)]
+impl Drop for CompileHold {
+    fn drop(&mut self) {
+        *self.0.mode.lock().unwrap() = CompileMode::Background;
+        self.0.released.notify_all();
+    }
 }
 
 /// Kernels compiled once for every context on a runtime.
@@ -849,6 +888,8 @@ impl Runtime {
                 validation: self.inner.validation,
                 compute_partition_split: self.inner.compute_partition_split,
                 storage_binding_range: self.inner.storage_binding_range,
+                #[cfg(test)]
+                compile_gate: Arc::clone(&self.inner.compile_gate),
             }),
         }
     }
@@ -1443,8 +1484,39 @@ impl Runtime {
                 validation,
                 compute_partition_split,
                 storage_binding_range,
+                #[cfg(test)]
+                compile_gate: Arc::default(),
             }),
         })
+    }
+
+    /// Hold every background compile on this runtime at its start until the returned
+    /// guard drops.
+    #[cfg(test)]
+    pub(crate) fn hold_compiles(&self) -> CompileHold {
+        *self.inner.compile_gate.mode.lock().unwrap() = CompileMode::Held;
+        CompileHold(Arc::clone(&self.inner.compile_gate))
+    }
+
+    /// Run every background compile on this runtime inside the submit that starts it.
+    #[cfg(test)]
+    pub(crate) fn compile_inline(&self) {
+        *self.inner.compile_gate.mode.lock().unwrap() = CompileMode::Inline;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn compiles_inline(&self) -> bool {
+        *self.inner.compile_gate.mode.lock().unwrap() == CompileMode::Inline
+    }
+
+    /// Called by a background compile before it starts; returns once compiles are not held.
+    #[cfg(test)]
+    pub(crate) fn pass_compile_gate(&self) {
+        let gate = &self.inner.compile_gate;
+        let mut mode = gate.mode.lock().unwrap();
+        while *mode == CompileMode::Held {
+            mode = gate.released.wait(mode).unwrap();
+        }
     }
 
     #[doc(hidden)]

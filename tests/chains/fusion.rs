@@ -13,6 +13,8 @@
 
 #[path = "../common/fusion_proptest.rs"]
 mod fusion_proptest;
+#[path = "../common/settle.rs"]
+mod settle;
 #[path = "../common/submission.rs"]
 mod submission;
 
@@ -645,9 +647,9 @@ fn composed_case(device: &Runtime, k: &Kernels, spec: &ChainSpec) -> Result<(), 
     Ok(())
 }
 
-/// Frames a retained chain runs: frame 1 settles, 2 plans and compiles, 3 promotes, and
-/// the rest replay the fused plan.
-const FRAMES: usize = 5;
+/// Frames a retained chain runs at least: frame 1 settles, 2 plans and starts the
+/// compiles, the first frame after they land promotes, and the rest replay the fused plan.
+const FRAMES: u32 = 5;
 
 fn record(scheme: &mut Scheme, k: &Kernels, spec: &ChainSpec, pool: &[Tensor]) -> Result<(), TestCaseError> {
     with_stages(k, spec, pool, |stages| {
@@ -683,7 +685,8 @@ fn automatic_case(
     record(&mut fused, k, spec, &fused_pool)?;
     let exact = policy == ArithmeticPolicy::MatchRecorded;
     let mut bound = model(spec, &init);
-    for frame in 1..=FRAMES {
+    let mut frames = settle::Frames::at_least(FRAMES);
+    while let Some(frame) = frames.next(fused.compiles_pending()) {
         let want = read_back(&mut unfused, &unfused_pool)?;
         let got = read_back(&mut fused, &fused_pool)?;
         check_model(&want, &bound)?;
@@ -719,9 +722,7 @@ fn plan(device: &Runtime, k: &Kernels, spec: &ChainSpec, policy: ArithmeticPolic
     scheme.set_automatic_fusion(true);
     scheme.set_arithmetic_policy(policy);
     record(&mut scheme, k, spec, &pool)?;
-    for _ in 0..3 {
-        drop(scheme.submit().map_err(fail)?);
-    }
+    settle::settle(&mut scheme, 3);
     let report = scheme.fusion_report();
     let labels = |l: &[goldy::SchemeLabel]| l.iter().map(|l| l.as_str().to_string()).collect::<Vec<_>>();
     Ok((
