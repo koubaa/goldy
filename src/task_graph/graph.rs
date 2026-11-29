@@ -941,6 +941,28 @@ fn merged_compute_render_fp(fp0: u64, fp1: u64) -> u64 {
     h.finish()
 }
 
+/// Resolve the merged fingerprint for `[part_idx, part_idx + 1]`.
+///
+/// On clean submits `partition_fps` reuses `replay.partition_keys` as sticky keys;
+/// when a merged pair already installed its `merged_fp` into both slots, hashing
+/// `(merged_fp, merged_fp)` again would mutate the key on every submit and force
+/// re-records and retirement waits.
+fn resolve_merged_partition_fp(
+    ir_clean: bool,
+    partition_keys: &[Option<u64>],
+    partition_fps: &[u64],
+    part_idx: usize,
+) -> u64 {
+    if ir_clean {
+        if let (Some(k0), Some(k1)) = (partition_keys[part_idx], partition_keys[part_idx + 1]) {
+            if k0 == k1 {
+                return k0;
+            }
+        }
+    }
+    merged_compute_render_fp(partition_fps[part_idx], partition_fps[part_idx + 1])
+}
+
 /// When the next partition is pure compute, merge upload and compute into one
 /// standalone command buffer so Metal records blit→compute in a single CB.
 ///
@@ -1950,7 +1972,8 @@ fn submit_resolved_ir_partitions_replay(
                 let merged = sidecar.merge_sync(sync.as_ref());
 
                 last_tv = if static_plan.partitions[part_idx].can_retain {
-                    let merged_fp = merged_compute_render_fp(partition_fps[part_idx], partition_fps[part_idx + 1]);
+                    let merged_fp =
+                        resolve_merged_partition_fp(ir_clean, &replay.partition_keys, &partition_fps, part_idx);
                     let slot_key = {
                         let _tz = crate::tracy_zone!("goldy.partition_loop.upload_compute_slot_key");
                         dynamic_partition_slot_key_precomputed(
@@ -2031,7 +2054,7 @@ fn submit_resolved_ir_partitions_replay(
                 try_merge_compute_render_range(ir, schedule, wave_ranges, part_idx, separate)
             };
             if let Some(merged_range) = merged_range {
-                let merged_fp = merged_compute_render_fp(partition_fps[part_idx], partition_fps[part_idx + 1]);
+                let merged_fp = resolve_merged_partition_fp(ir_clean, &replay.partition_keys, &partition_fps, part_idx);
                 let merged_waves = {
                     let schedule = &cache.as_ref().unwrap().schedule;
                     schedule.waves[merged_range.clone()].to_vec()
@@ -3828,6 +3851,305 @@ mod slice_retention_tests {
     #[test]
     fn slot_key_rerecord_skips_wait_for_unseen_deposit_variant_fused() {
         assert_slot_key_retirement_gating(true);
+    }
+
+    /// Regression: when a fused upload+compute graph actually splits into two
+    /// partitions (`merged_upload_compute = Some(..)`), clean resubmits must keep
+    /// `merged_fp` stable instead of re-hashing `(merged_fp, merged_fp)` on every
+    /// frame (which mutated `slot_key`, leaked retained graphs, and triggered
+    /// `ensure_partition_retired_before_rerecord` on every submit).
+    #[test]
+    fn merged_upload_compute_clean_resubmit_keeps_merged_fp_stable_and_skips_wait() {
+        let mut backend = MockBackend::new();
+        backend.fuse_upload_with_compute_partitions = true;
+        backend.hold_gpu_progress = true;
+        let device = Arc::new(Runtime::from_backend(Box::new(backend)).unwrap());
+        let ctx = device.create_context().unwrap();
+        let shader = mock_shader(&device);
+        let p = mock_pipeline(&device, &shader);
+        let b0 = mock_buf(&device);
+        let b1 = mock_buf(&device);
+        let b2 = mock_buf(&device);
+        let b3 = mock_buf(&device);
+
+        // 3 waves with max barrier cost at wave 1 (2 buffers: b0, b1) vs wave 2 (1 buffer: b2):
+        // BarrierCost splits into [0..1] (upload-only) and [1..3] (pure compute), so
+        // `try_merge_upload_compute_range` actually fires for partition 0 + 1.
+        let mut ir = GraphIR::default();
+        ir.nodes.push(TaskNode {
+            group: None,
+            label: "upload_a".into(),
+            bindings: vec![
+                ResourceBinding {
+                    resource: ResourceId::Deposit(0),
+                    access: NodeAccess::Read,
+                },
+                ResourceBinding {
+                    resource: ResourceId::Buffer(b0.handle),
+                    access: NodeAccess::Write,
+                },
+            ],
+            kind: NodeKind::CopyBuffer {
+                src: ResourceId::Deposit(0),
+                src_offset: 0,
+                dst: ResourceId::Buffer(b0.handle),
+                dst_offset: 0,
+                size: 64,
+            },
+        });
+        ir.nodes.push(TaskNode {
+            group: None,
+            label: "upload_b".into(),
+            bindings: vec![
+                ResourceBinding {
+                    resource: ResourceId::Deposit(0),
+                    access: NodeAccess::Read,
+                },
+                ResourceBinding {
+                    resource: ResourceId::Buffer(b1.handle),
+                    access: NodeAccess::Write,
+                },
+            ],
+            kind: NodeKind::CopyBuffer {
+                src: ResourceId::Deposit(0),
+                src_offset: 0,
+                dst: ResourceId::Buffer(b1.handle),
+                dst_offset: 0,
+                size: 64,
+            },
+        });
+        ir.nodes.push(TaskNode {
+            group: None,
+            label: "compute_1".into(),
+            bindings: vec![
+                ResourceBinding {
+                    resource: ResourceId::Buffer(b0.handle),
+                    access: NodeAccess::Read,
+                },
+                ResourceBinding {
+                    resource: ResourceId::Buffer(b1.handle),
+                    access: NodeAccess::Read,
+                },
+                ResourceBinding {
+                    resource: ResourceId::Buffer(b2.handle),
+                    access: NodeAccess::Write,
+                },
+            ],
+            kind: NodeKind::Dispatch {
+                pipeline: p.handle,
+                resource_slots: vec![],
+                user_slots: vec![],
+                launch_words: Vec::new(),
+                dispatch: DispatchDim::Direct { x: 1, y: 1, z: 1 },
+            },
+        });
+        ir.nodes.push(TaskNode {
+            group: None,
+            label: "compute_2".into(),
+            bindings: vec![
+                ResourceBinding {
+                    resource: ResourceId::Buffer(b2.handle),
+                    access: NodeAccess::Read,
+                },
+                ResourceBinding {
+                    resource: ResourceId::Buffer(b3.handle),
+                    access: NodeAccess::Write,
+                },
+            ],
+            kind: NodeKind::Dispatch {
+                pipeline: p.handle,
+                resource_slots: vec![],
+                user_slots: vec![],
+                launch_words: Vec::new(),
+                dispatch: DispatchDim::Direct { x: 1, y: 1, z: 1 },
+            },
+        });
+
+        // Confirm the test graph actually triggers `merged_upload_compute`.
+        let edges = analysis::build_edges(&ir);
+        let schedule = analysis::schedule_waves(&ir, &edges);
+        let ranges =
+            analysis::partition_wave_ranges(&ir, &schedule, crate::runtime::ComputePartitionSplit::BarrierCost);
+        assert_eq!(ranges, vec![0..1, 1..3]);
+        assert_eq!(
+            try_merge_upload_compute_range(&ir, &schedule, &ranges, 0, true),
+            Some(0..3),
+            "test graph must exercise merged_upload_compute"
+        );
+
+        let mut state = IrSubmitState::new();
+        let pool = Arc::new(crate::deposit_pool::DepositExchangePool::new());
+        let mut present_slots = Vec::new();
+        let _cb = crate::test_support::CbReuseOverride::force_enabled();
+
+        let mut submit_with =
+            |state: &mut IrSubmitState, handle: BufferHandle, ir_clean: bool| -> (u64, PartitionSubmitResult) {
+                let claim = crate::exchange::DepositClaim::new(handle, 64, Arc::clone(&pool));
+                let mut uploads = std::collections::HashMap::new();
+                uploads.insert(0, claim.resolved());
+                let mut deposit_claims = std::collections::HashMap::new();
+                deposit_claims.insert(0, Some(claim));
+                let mut partial = PartitionSubmitResult::default();
+                let mut partial_tv = 0u64;
+                state
+                    .submit_pipelined_and_retain_with_presents(
+                        &ctx,
+                        &ir,
+                        &mut present_slots,
+                        None,
+                        &uploads,
+                        &mut deposit_claims,
+                        &ResourceKeyMap::default(),
+                        &[],
+                        ir_clean,
+                        &mut partial,
+                        &mut partial_tv,
+                        &[],
+                    )
+                    .unwrap()
+            };
+
+        // Frame 1: records fused upload+compute variant for backing #1; GPU stays in flight.
+        let h1 = pool.take_or_alloc(&ctx, 64, 1).unwrap();
+        let (tv1, res1) = submit_with(&mut state, h1, false);
+        assert_eq!(res1.records, 1);
+        assert_eq!(ctx.gpu_progress(), 0);
+
+        // Frame 2 (ir_clean = true, unseen backing #2): must NOT mutate merged_fp or call wait_until.
+        let h2 = pool.take_or_alloc(&ctx, 64, 1).unwrap();
+        assert_ne!(h1, h2);
+        let (tv2, res2) = submit_with(&mut state, h2, true);
+        assert!(tv2 > tv1);
+        assert_eq!(res2.records, 1);
+        assert_eq!(ctx.gpu_progress(), 0, "fused unseen slot_key must not stall on frame 1");
+        device.with_mock(|m| {
+            assert_eq!(
+                m.wait_until_count, 0,
+                "merged_upload_compute unseen slot_key must not call wait_until"
+            );
+        });
+
+        // Retire frame 1 so backing #1 is reused on frame 3; clean resubmit must hit retained cache.
+        ctx.wait_until(tv1).unwrap();
+        let h1_reused = pool.take_or_alloc(&ctx, 64, 1).unwrap();
+        assert_eq!(h1_reused, h1);
+        let (_, res3) = submit_with(&mut state, h1_reused, true);
+        assert_eq!(res3.records, 0, "steady-state merged_upload_compute must not re-record");
+        assert_eq!(
+            res3.resubmit_hits, 1,
+            "steady-state merged_upload_compute must hit retained cache"
+        );
+    }
+
+    /// Regression: `merged_compute_render` clean resubmits must keep `merged_fp`
+    /// stable and hit `try_resubmit_retained` instead of re-hashing and re-recording.
+    #[cfg(feature = "graphics")]
+    #[test]
+    fn merged_compute_render_clean_resubmit_hits_retained_cache() {
+        let mut backend = MockBackend::new();
+        backend.hold_gpu_progress = true;
+        let device = Arc::new(Runtime::from_backend(Box::new(backend)).unwrap());
+        let ctx = device.create_context().unwrap();
+        let shader = mock_shader(&device);
+        let p = mock_pipeline(&device, &shader);
+        let buf = mock_buf(&device);
+        let rt = crate::render_target::RenderTarget::new_with_depth(
+            &device,
+            4,
+            4,
+            crate::types::TextureFormat::Rgba8Unorm,
+            None,
+        )
+        .unwrap();
+
+        let mut ir = GraphIR::default();
+        ir.nodes.push(TaskNode {
+            group: None,
+            label: "compute".into(),
+            bindings: vec![ResourceBinding {
+                resource: ResourceId::Buffer(buf.handle),
+                access: NodeAccess::Write,
+            }],
+            kind: NodeKind::Dispatch {
+                pipeline: p.handle,
+                resource_slots: vec![],
+                user_slots: vec![],
+                launch_words: Vec::new(),
+                dispatch: DispatchDim::Direct { x: 1, y: 1, z: 1 },
+            },
+        });
+        ir.nodes.push(TaskNode {
+            group: None,
+            label: "render".into(),
+            bindings: vec![ResourceBinding {
+                resource: ResourceId::Buffer(buf.handle),
+                access: NodeAccess::Read,
+            }],
+            kind: NodeKind::RenderPass {
+                target: rt.backend_handle(),
+                color_load: crate::types::TargetLoad::Clear(crate::types::Color::BLACK),
+                commands: Vec::new(),
+            },
+        });
+
+        let mut state = IrSubmitState::new();
+        let mut present_slots = Vec::new();
+        let uploads = std::collections::HashMap::new();
+        let mut deposit_claims = std::collections::HashMap::new();
+        let _cb = crate::test_support::CbReuseOverride::force_enabled();
+
+        let mut partial1 = PartitionSubmitResult::default();
+        let mut partial_tv1 = 0u64;
+        let (_, res1) = state
+            .submit_pipelined_and_retain_with_presents(
+                &ctx,
+                &ir,
+                &mut present_slots,
+                None,
+                &uploads,
+                &mut deposit_claims,
+                &ResourceKeyMap::default(),
+                &[],
+                false,
+                &mut partial1,
+                &mut partial_tv1,
+                &[],
+            )
+            .unwrap();
+        assert_eq!(res1.records, 1);
+
+        let mut partial2 = PartitionSubmitResult::default();
+        let mut partial_tv2 = partial_tv1;
+        let (_, res2) = state
+            .submit_pipelined_and_retain_with_presents(
+                &ctx,
+                &ir,
+                &mut present_slots,
+                None,
+                &uploads,
+                &mut deposit_claims,
+                &ResourceKeyMap::default(),
+                &[],
+                true,
+                &mut partial2,
+                &mut partial_tv2,
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            res2.records, 0,
+            "clean merged_compute_render resubmit must not re-record"
+        );
+        assert_eq!(
+            res2.resubmit_hits, 1,
+            "clean merged_compute_render resubmit must hit retained cache"
+        );
+        device.with_mock(|m| {
+            assert_eq!(
+                m.wait_until_count, 0,
+                "clean merged_compute_render cache hit must not call wait_until"
+            );
+        });
     }
 
     // ------------------------------------------------------------------
