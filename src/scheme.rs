@@ -9893,6 +9893,56 @@ void tint(Scattered<uint> buf, ThreadId id, uint a, uint b) { buf[0] = a + b; }
         assert!(f.scheme.specialization().cached_variants() <= SpecializationPolicy::default().max_cached_variants);
     }
 
+    /// One scheme with a dispatch per entry of `words`, each recorded with that word.
+    fn record_sites(device: &Arc<Runtime>, words: &[u32]) -> (Scheme, Vec<NodeId>, crate::Buffer) {
+        let ctx = device.create_context().unwrap();
+        let shader = scalar_shader(device);
+        let universal = ComputePipeline::new(device, &shader).expect("pipeline");
+        let buf = buffer(device);
+        let mut scheme = Scheme::new(&ctx);
+        let nodes = words
+            .iter()
+            .map(|&w| {
+                scheme
+                    .node("tint", &universal)
+                    .with_parcel(&buf, NodeAccess::Write)
+                    .with_param(w)
+                    .with_param(0)
+                    .dispatch(1, 1, 1)
+            })
+            .collect();
+        (scheme, nodes, buf)
+    }
+
+    #[test]
+    fn variants_beyond_the_cache_all_land_from_one_submit() {
+        let _cb = crate::test_support::CbReuseOverride::force_enabled();
+        let _spec = SpecializationOverride::force_enabled();
+        let device = mock_runtime();
+        let sites = SpecializationPolicy::DEFAULT_MAX_CACHED_VARIANTS as u32 + 8;
+        let words: Vec<u32> = (0..sites).collect();
+        let (mut scheme, nodes, _buf) = record_sites(&device, &words);
+        frames(&mut scheme, 2);
+        assert!(nodes.iter().all(|&n| scheme.node_is_specialized(n)));
+        assert!(!scheme.compiles_pending());
+        let stats = scheme.replay_stats();
+        assert_eq!(stats.specialization_warms, u64::from(sites));
+        assert_eq!(stats.specialization_promotions, u64::from(sites));
+        assert_eq!(variant_compiles(&device), sites as usize);
+    }
+
+    #[test]
+    fn sites_baking_the_same_words_share_one_compile() {
+        let _cb = crate::test_support::CbReuseOverride::force_enabled();
+        let _spec = SpecializationOverride::force_enabled();
+        let device = mock_runtime();
+        let (mut scheme, nodes, _buf) = record_sites(&device, &[7, 7]);
+        frames(&mut scheme, 2);
+        assert!(nodes.iter().all(|&n| scheme.node_is_specialized(n)));
+        assert_eq!(scheme.replay_stats().specialization_warms, 1);
+        assert_eq!(variant_compiles(&device), 1);
+    }
+
     mod fused {
         use super::*;
         use crate::kernel::{FusedKernel, Invocation};
