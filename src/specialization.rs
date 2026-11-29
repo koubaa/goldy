@@ -452,7 +452,7 @@ impl Drop for SchemePredictor {
     /// A compile outliving its scheme can still be inside Slang when the process exits,
     /// racing the library's static destructors.
     fn drop(&mut self) {
-        self.wait_for_compiles();
+        self.join_workers();
     }
 }
 
@@ -740,8 +740,7 @@ impl SchemePredictor {
         self.sites.values().any(|s| s.job.is_some() || s.ready.is_some())
     }
 
-    /// Join every compile this scheme started.
-    pub(crate) fn wait_for_compiles(&mut self) {
+    fn join_workers(&mut self) {
         for worker in self.workers.drain(..) {
             let _ = worker.join();
         }
@@ -1000,21 +999,32 @@ fn spawn_compile(
     let label = site.label.clone();
     let worker_job = Arc::clone(&job);
 
-    let thread = std::thread::Builder::new()
-        .name("goldy-specialize".into())
-        .spawn(move || {
-            let job = worker_job;
-            let result = compile_variant(&device, &provenance, &entry, &label, &job.baked, &job.holders);
-            let outcome = match result {
-                Ok(Some(pipeline)) => Ok(Arc::new(pipeline)),
-                // Abandoned before it did any work: nobody polls it, nothing to cache.
-                Ok(None) => Err("abandoned before it started".into()),
-                Err(err) => Err(err),
-            };
-            *job.outcome.lock().unwrap() = Some(outcome);
-        });
+    #[cfg(test)]
+    let inline = device.compiles_inline();
+    let work = move || {
+        let job = worker_job;
+        #[cfg(test)]
+        device.pass_compile_gate();
+        // A site polls until an outcome lands, so even a panic must land one.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            compile_variant(&device, &provenance, &entry, &label, &job.baked, &job.holders)
+        }));
+        let outcome = match result {
+            Ok(Ok(Some(pipeline))) => Ok(Arc::new(pipeline)),
+            // Abandoned before it did any work: nobody polls it, nothing to cache.
+            Ok(Ok(None)) => Err("abandoned before it started".into()),
+            Ok(Err(err)) => Err(err),
+            Err(_) => Err("specialization worker panicked".into()),
+        };
+        *job.outcome.lock().unwrap() = Some(outcome);
+    };
+    #[cfg(test)]
+    if inline {
+        work();
+        return WarmJob { baked, job };
+    }
 
-    match thread {
+    match std::thread::Builder::new().name("goldy-specialize".into()).spawn(work) {
         Ok(handle) => workers.push(handle),
         Err(err) => *job.outcome.lock().unwrap() = Some(Err(format!("spawn specialization worker: {err}"))),
     }

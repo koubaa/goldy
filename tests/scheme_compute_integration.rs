@@ -1,3 +1,5 @@
+#[path = "common/settle.rs"]
+mod settle;
 #[path = "common/submission.rs"]
 mod submission;
 #[path = "common/upload.rs"]
@@ -5,6 +7,7 @@ mod upload;
 
 #[cfg(feature = "gpu")]
 mod imp {
+    use crate::settle;
     use crate::submission::submission_context;
     use crate::upload::write_to_parcel;
     use goldy::{
@@ -363,29 +366,33 @@ mod imp {
             .with_param(7)
             .dispatch(1, 1, 1);
 
-        // Submit once, check every element, and let any compile the predictor started land
-        // before the next frame polls for it.
+        // Submit once and check every element.
         let frame_and_check = |scheme: &mut Scheme, factor: u32, bias: u32, what: &str| {
             let mut frame = scheme.submit().expect(what);
             for (i, &val) in read_grant_u32(&mut frame, &data, 64).iter().enumerate() {
                 let i = i as u32;
                 assert_eq!(val, i * factor + bias, "{what}: element {i}");
             }
-            goldy::test_support::wait_for_specialization_compiles(scheme);
+        };
+        // `frame_and_check` at least `min` frames, then until nothing is pending.
+        let frames_and_check = |scheme: &mut Scheme, factor: u32, bias: u32, min: u32, what: &str| {
+            let mut frames = settle::Frames::at_least(min);
+            while let Some(f) = frames.next(scheme.compiles_pending()) {
+                frame_and_check(scheme, factor, bias, &format!("{what} {f}"));
+            }
         };
 
         // Neither word has changed since recording: frame 1 starts the compile baking both,
-        // and frame 2 swaps the variant in as a params-only re-record.
-        for f in 1..=2 {
-            frame_and_check(&mut scheme, 3, 7, &format!("frame {f} (universal or variant)"));
-        }
+        // and frame 2, or the first frame after the compile lands, swaps the variant in as a
+        // params-only re-record.
+        frames_and_check(&mut scheme, 3, 7, 2, "frame (universal or variant)");
         let stats = scheme.replay_stats();
         if predicts {
             assert_eq!(
                 stats.specialization_warms, 1,
                 "one compile for the recorded (factor, bias) pair"
             );
-            assert_eq!(stats.specialization_promotions, 1, "promoted on the second frame");
+            assert_eq!(stats.specialization_promotions, 1, "promoted once the compile landed");
             assert!(scheme.node_is_specialized(node));
             assert_eq!(stats.records, 2, "initial record plus the promotion re-record");
         } else {
@@ -409,9 +416,7 @@ mod imp {
         // Left alone again, the site re-earns a specialization for the new facts (bias first,
         // since it never moved; factor once it has held long enough) and still computes the
         // same thing.
-        for f in 1..=25 {
-            frame_and_check(&mut scheme, 5, 7, &format!("post-demotion frame {f}"));
-        }
+        frames_and_check(&mut scheme, 5, 7, 25, "post-demotion frame");
         let stats = scheme.replay_stats();
         if predicts {
             assert!(scheme.node_is_specialized(node), "re-promoted on the new facts");

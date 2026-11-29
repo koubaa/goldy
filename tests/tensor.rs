@@ -2,6 +2,8 @@
 
 #![cfg(all(feature = "gpu", feature = "tensor"))]
 
+#[path = "common/settle.rs"]
+mod settle;
 #[path = "common/submission.rs"]
 mod submission;
 
@@ -107,27 +109,9 @@ fn read_f32(scheme: &mut Scheme, buf: &goldy::Buffer) -> Vec<f32> {
     bytemuck::cast_slice(&bytes).to_vec()
 }
 
-/// Submit until fusion has planned (after a clean submit) and every compile settled.
+/// Submit back to back until fusion has planned and every compile has been swapped in.
 fn settle_fusion(scheme: &mut Scheme) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-    loop {
-        drop(scheme.submit().expect("submit"));
-        let compiling = scheme
-            .fusion_report()
-            .regions
-            .iter()
-            .any(|region| matches!(region.status, goldy::FusionRegionStatus::Compiling));
-        let planned = scheme.replay_stats().clean_submits > 0;
-        if planned && !scheme.compiles_pending() && !compiling {
-            return;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "fusion did not settle: {:?}",
-            scheme.fusion_report()
-        );
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    settle::settle(scheme, 1);
 }
 
 /// Whether fusion declined a run because the device could contract the arithmetic of
@@ -936,13 +920,15 @@ fn strided_views_survive_layout_promotion() {
         assert_eq!(take(plane.buffer()), transposed, "{what}: transpose");
         assert_eq!(take(cube.buffer()), permuted, "{what}: permute");
         drop(sub);
-        goldy::test_support::wait_for_specialization_compiles(scheme);
     };
 
     // Shape facts are certain, so the first submit already warms every variant and the
-    // second swaps them in.
+    // first submit after they land swaps them in.
     frame_and_check(&mut scheme, "universal");
-    frame_and_check(&mut scheme, "promoted");
+    let mut frames = settle::Frames::at_least(1);
+    while frames.next(scheme.compiles_pending()).is_some() {
+        frame_and_check(&mut scheme, "universal or promoted");
+    }
     let stats = scheme.replay_stats();
     if predicts {
         assert_eq!(stats.specialization_warms, 3, "col1 and col2 share one compile");

@@ -159,17 +159,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   failed compile leaves its region unfused. `set_node_param` on a constituent reaches the
   fused dispatch. `Scheme::fusion_report` lists the regions (with their status) and the
   rejected runs (with their `FusionRejection`). `ReplayStats` counts `fusion_promotions`,
-  `fusion_fallbacks` and `fusion_compile_failures`. `test_support` gains `FusionCompileFault`
-  and `wait_for_fusion_compiles`. A semantic region rounds the product each operation ends in
+  `fusion_fallbacks` and `fusion_compile_failures`. `test_support` gains `FusionCompileFault`.
+  A semantic region rounds the product each operation ends in
   before another reads it (`goldy_exact_mul`: SPIR-V `NoContraction`, HLSL `precise`, CUDA
   `__fmul_rn`), so no device contracts across a boundary the separate dispatches stored at.
   A fused mean divides by its length through `goldy_exact_div` (`__fdiv_rn` on CUDA), as the
   unfused kernel divides by a length it reads at run time, so the constant divisor is not
   folded into a multiply by its reciprocal.
 
-- **`Scheme::compiles_pending`** — whether a specialized variant or fused kernel is still
-  compiling, or compiled and not yet swapped in. Submits never wait for these compiles; a
-  benchmark that wants the steady state keeps submitting until it returns `false`.
+- **`Scheme::compiles_pending`** — whether a later submit may still change what the scheme
+  runs with nothing else changing: a specialized variant or fused kernel is compiling or
+  compiled and not yet swapped in, or automatic fusion has yet to plan. Submits never wait
+  for these compiles; a caller that wants the steady state, such as a benchmark before its
+  timed loop, submits back to back until it returns `false`, with no wait or sleep.
 
 - **Scheme-local temporaries** — `Scheme::temporary_buffer::<T>(len)` declares a `Temporary`,
   a buffer whose contents exist only within one submission of that scheme. It binds like a
@@ -205,6 +207,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Runtime::acquire_texture(..., init)`.
 
 ### Changed
+
+- **No waiting on background compiles** (breaking, test support) —
+  `test_support::wait_for_specialization_compiles` and
+  `test_support::wait_for_fusion_compiles` are removed. Submits never wait for
+  specialized or fused compiles, and nothing else needs to: submit back to back until
+  `Scheme::compiles_pending` returns `false`.
 
 - **Generated-kernel push ABI 5** (breaking) — native push/root constants shrink
   from 128 to 96 bytes by removing the obsolete 32-byte bindless-index region.
@@ -360,6 +368,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A compile that panics no longer leaves its scheme pending** — a specialization or
+  fusion worker that panicked never recorded an outcome, so the site or region stayed
+  compiling and `Scheme::compiles_pending` stayed `true`. The panic now lands as a failed
+  compile: the variant counts toward pinning the site, and the region stays unfused.
+
 - **Specialized variants are not lost to the cache** — a compile worker filed its variant
   in the scheme's 16-entry cache and the site looked it up there when it collected the
   compile, so a scheme warming more distinct variants in one submit lost the ones
@@ -437,9 +450,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   already compiled used to promote on the submit that planned them, a frame earlier than
   a cold compile. The planning submit now never promotes; the plan promotes on the first
   later submit at which all its regions have compiled, whichever scheme compiled them, so
-  a warm cache saves the compile but not a frame. Waiting for a scheme's fused compiles
-  (`test_support::wait_for_fusion_compiles`) also waits for regions a sibling is still
-  compiling.
+  a warm cache saves the compile but not a frame.
 
 - **Submits no longer scan every stamp for a narrowed view** — cross-submit sync looked
   up a resource without a stamp of its own (a range of a buffer, as narrowed views

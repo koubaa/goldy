@@ -2627,24 +2627,18 @@ impl Scheme {
         node.scheme_id == self.scheme_id && self.specialization.is_promoted(self.executed_node(node.index()) as u32)
     }
 
-    /// Block until every in-flight specialization compile has finished (test support).
-    pub(crate) fn wait_for_specialization_compiles(&mut self) {
-        self.specialization.wait_for_compiles();
-    }
-
-    /// Block until every in-flight fused compile has finished (test support).
-    pub(crate) fn wait_for_fusion_compiles(&mut self) {
-        self.fusion.wait_for_compiles();
-    }
-
-    /// Whether this scheme has background compiles outstanding: a specialized variant or
-    /// fused kernel still compiling, or one compiled that later submits have yet to swap in.
+    /// Whether a later submit may still change what this scheme runs with nothing else
+    /// changing: a specialized variant or fused kernel is compiling or waiting to be
+    /// swapped in, or automatic fusion has yet to plan.
     ///
-    /// Submits never wait for these compiles, so a short run measures the recorded
-    /// dispatches. A benchmark that wants the steady state keeps submitting until this
-    /// returns `false`.
+    /// Submits never wait for these compiles. Each submit runs what the scheme recorded
+    /// until a compile lands, and the first submit after it lands swaps the result in. A
+    /// caller that wants the steady state keeps submitting until this returns `false`;
+    /// from then on submits swap nothing in until the caller records, includes or sets a
+    /// param. How many submits that takes depends on how fast compiles run.
     pub fn compiles_pending(&self) -> bool {
-        self.specialization.has_pending() || self.fusion.is_compiling()
+        let fusion = self.automatic_fusion() && self.record_errors.is_empty() && self.fusion.is_settling();
+        self.specialization.has_pending() || fusion
     }
 
     /// Turn automatic fusion on or off for this scheme, whatever `GOLDY_FUSION` says.
@@ -9551,10 +9545,16 @@ void tint(Scattered<uint> buf, ThreadId id, uint a, uint b) { buf[0] = a + b; }
         }
     }
 
-    /// Submit once and let any compile the predictor started finish before the next frame.
+    /// A mock runtime whose compiles land inside the submit that starts them, so a test
+    /// reads what the predictor decides on each submit.
+    fn runtime() -> Arc<Runtime> {
+        let device = mock_runtime();
+        device.compile_inline();
+        device
+    }
+
     fn frame(scheme: &mut Scheme) {
         scheme.submit().unwrap();
-        scheme.wait_for_specialization_compiles();
     }
 
     fn frames(scheme: &mut Scheme, n: u32) {
@@ -9569,7 +9569,7 @@ void tint(Scattered<uint> buf, ThreadId id, uint a, uint b) { buf[0] = a + b; }
 
     #[test]
     fn recorded_words_bake_at_the_first_submit_and_the_node_rebinds() {
-        let device = mock_runtime();
+        let device = runtime();
         let pool = &device;
         let mut f = record(&device, &pool, &[7, 9]);
         let node = f.node;
@@ -9604,8 +9604,36 @@ void tint(Scattered<uint> buf, ThreadId id, uint a, uint b) { buf[0] = a + b; }
     }
 
     #[test]
-    fn a_change_before_the_first_submit_is_still_recording() {
+    fn submits_run_the_universal_pipeline_until_the_variant_lands() {
         let device = mock_runtime();
+        let pool = &device;
+        let mut f = record(&device, &pool, &[7, 9]);
+        let universal = f.universal.handle;
+        let held = device.hold_compiles();
+        for _ in 0..20 {
+            frame(&mut f.scheme);
+            assert!(!f.scheme.node_is_specialized(f.node));
+            assert_eq!(bound_pipeline(&f.scheme, f.node), universal);
+            assert!(f.scheme.compiles_pending());
+        }
+        assert_eq!(f.scheme.replay_stats().records, 1);
+
+        drop(held);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while f.scheme.compiles_pending() {
+            frame(&mut f.scheme);
+            assert!(std::time::Instant::now() < deadline, "the variant never landed");
+        }
+        assert!(f.scheme.node_is_specialized(f.node));
+        let stats = f.scheme.replay_stats();
+        assert_eq!(stats.specialization_warms, 1);
+        assert_eq!(stats.specialization_promotions, 1);
+        assert_eq!(stats.records, 2);
+    }
+
+    #[test]
+    fn a_change_before_the_first_submit_is_still_recording() {
+        let device = runtime();
         let pool = &device;
         let mut f = record(&device, &pool, &[7]);
         f.scheme.set_node_param(f.node, 0, 8).unwrap();
@@ -9619,7 +9647,7 @@ void tint(Scattered<uint> buf, ThreadId id, uint a, uint b) { buf[0] = a + b; }
 
     #[test]
     fn a_dirty_scheme_still_promotes_its_stable_nodes() {
-        let device = mock_runtime();
+        let device = runtime();
         let pool = &device;
         let mut f = record(&device, &pool, &[0]);
         let stable = f
@@ -9640,7 +9668,7 @@ void tint(Scattered<uint> buf, ThreadId id, uint a, uint b) { buf[0] = a + b; }
 
     #[test]
     fn demotes_in_set_node_param_when_a_baked_word_changes() {
-        let device = mock_runtime();
+        let device = runtime();
         let pool = &device;
         let mut f = fixture(&device, &pool, &[7, 9]);
         let node = f.node;
@@ -9663,7 +9691,7 @@ void tint(Scattered<uint> buf, ThreadId id, uint a, uint b) { buf[0] = a + b; }
 
     #[test]
     fn a_changed_slot_must_hold_longer_before_it_is_baked_again() {
-        let device = mock_runtime();
+        let device = runtime();
         let pool = &device;
         let mut f = fixture(&device, &pool, &[7, 9]);
         let node = f.node;
@@ -9693,7 +9721,7 @@ void tint(Scattered<uint> buf, ThreadId id, uint a, uint b) { buf[0] = a + b; }
 
     #[test]
     fn a_word_that_flips_every_frame_is_baked_once_then_left_dynamic() {
-        let device = mock_runtime();
+        let device = runtime();
         let pool = &device;
         let mut f = fixture(&device, &pool, &[0]);
         let node = f.node;
@@ -9711,7 +9739,7 @@ void tint(Scattered<uint> buf, ThreadId id, uint a, uint b) { buf[0] = a + b; }
 
     #[test]
     fn a_word_that_flips_every_few_frames_is_burned_and_left_dynamic() {
-        let device = mock_runtime();
+        let device = runtime();
         let pool = &device;
         let mut f = fixture(&device, &pool, &[7, 0]);
         let node = f.node;
@@ -9733,7 +9761,7 @@ void tint(Scattered<uint> buf, ThreadId id, uint a, uint b) { buf[0] = a + b; }
 
     #[test]
     fn a_cached_variant_is_promoted_without_recompiling() {
-        let device = mock_runtime();
+        let device = runtime();
         let pool = &device;
         let mut f = fixture(&device, &pool, &[7]);
         let node = f.node;
@@ -9757,7 +9785,7 @@ void tint(Scattered<uint> buf, ThreadId id, uint a, uint b) { buf[0] = a + b; }
 
     #[test]
     fn repeated_compile_failures_pin_the_site() {
-        let device = mock_runtime();
+        let device = runtime();
         let pool = &device;
         with_mock(&device, |m| m.fail_specialized_shader_creates = true);
         let mut f = fixture(&device, &pool, &[7]);
@@ -9778,7 +9806,7 @@ void tint(Scattered<uint> buf, ThreadId id, uint a, uint b) { buf[0] = a + b; }
 
     #[test]
     fn nodes_without_scalar_params_are_not_tracked() {
-        let device = mock_runtime();
+        let device = runtime();
         let pool = &device;
         let mut f = fixture(&device, &pool, &[]);
         frames(&mut f.scheme, 2 * PROMOTE);
@@ -9789,7 +9817,7 @@ void tint(Scattered<uint> buf, ThreadId id, uint a, uint b) { buf[0] = a + b; }
 
     #[test]
     fn off_switch_keeps_every_node_on_the_callers_pipeline() {
-        let device = mock_runtime();
+        let device = runtime();
         let pool = &device;
         let mut f = record(&device, &pool, &[7]);
         let _off = SpecializationOverride::force_disabled();
@@ -9802,7 +9830,7 @@ void tint(Scattered<uint> buf, ThreadId id, uint a, uint b) { buf[0] = a + b; }
 
     #[test]
     fn turning_specialization_off_at_runtime_demotes_promoted_sites() {
-        let device = mock_runtime();
+        let device = runtime();
         let pool = &device;
         let mut f = fixture(&device, &pool, &[7]);
         let node = f.node;
@@ -9820,7 +9848,7 @@ void tint(Scattered<uint> buf, ThreadId id, uint a, uint b) { buf[0] = a + b; }
 
     #[test]
     fn caller_set_node_pipeline_replaces_the_universal_and_restarts_history() {
-        let device = mock_runtime();
+        let device = runtime();
         let pool = &device;
         let mut f = fixture(&device, &pool, &[7]);
         let node = f.node;
@@ -9846,7 +9874,7 @@ void tint(Scattered<uint> buf, ThreadId id, uint a, uint b) { buf[0] = a + b; }
 
     #[test]
     fn topology_dirtiness_leaves_a_settled_site_alone() {
-        let device = mock_runtime();
+        let device = runtime();
         let pool = &device;
         let mut f = fixture(&device, &pool, &[7, 9]);
         let node = f.node;
@@ -9861,7 +9889,7 @@ void tint(Scattered<uint> buf, ThreadId id, uint a, uint b) { buf[0] = a + b; }
 
     #[test]
     fn a_job_is_cancelled_when_its_baked_word_moves_before_it_lands() {
-        let device = mock_runtime();
+        let device = runtime();
         let pool = &device;
         let mut f = record(&device, &pool, &[7]);
         let node = f.node;
@@ -9881,7 +9909,7 @@ void tint(Scattered<uint> buf, ThreadId id, uint a, uint b) { buf[0] = a + b; }
 
     #[test]
     fn variants_are_scheme_owned_and_bounded() {
-        let device = mock_runtime();
+        let device = runtime();
         let pool = &device;
         let mut f = fixture(&device, &pool, &[7]);
         let node = f.node;
@@ -9918,7 +9946,7 @@ void tint(Scattered<uint> buf, ThreadId id, uint a, uint b) { buf[0] = a + b; }
     fn variants_beyond_the_cache_all_land_from_one_submit() {
         let _cb = crate::test_support::CbReuseOverride::force_enabled();
         let _spec = SpecializationOverride::force_enabled();
-        let device = mock_runtime();
+        let device = runtime();
         let sites = SpecializationPolicy::DEFAULT_MAX_CACHED_VARIANTS as u32 + 8;
         let words: Vec<u32> = (0..sites).collect();
         let (mut scheme, nodes, _buf) = record_sites(&device, &words);
@@ -9935,7 +9963,7 @@ void tint(Scattered<uint> buf, ThreadId id, uint a, uint b) { buf[0] = a + b; }
     fn sites_baking_the_same_words_share_one_compile() {
         let _cb = crate::test_support::CbReuseOverride::force_enabled();
         let _spec = SpecializationOverride::force_enabled();
-        let device = mock_runtime();
+        let device = runtime();
         let (mut scheme, nodes, _buf) = record_sites(&device, &[7, 7]);
         frames(&mut scheme, 2);
         assert!(nodes.iter().all(|&n| scheme.node_is_specialized(n)));
@@ -10004,7 +10032,7 @@ void tint(Scattered<uint> buf, ThreadId id, uint a, uint b) { buf[0] = a + b; }
         fn a_fused_dispatch_specializes_as_one_site_and_demotes_to_its_universal() {
             let _cb = crate::test_support::CbReuseOverride::force_enabled();
             let _spec = SpecializationOverride::force_enabled();
-            let device = mock_runtime();
+            let device = runtime();
             let k = Kernels::prepare(&device);
             let p = parcels(&device);
             let fused = FusedKernel::prepare(&device, &k.chain(&p)).unwrap();
@@ -10034,7 +10062,7 @@ void tint(Scattered<uint> buf, ThreadId id, uint a, uint b) { buf[0] = a + b; }
         fn fused_kernels_with_one_identity_share_variants() {
             let _cb = crate::test_support::CbReuseOverride::force_enabled();
             let _spec = SpecializationOverride::force_enabled();
-            let device = mock_runtime();
+            let device = runtime();
             let k = Kernels::prepare(&device);
             let (p, q) = (parcels(&device), parcels(&device));
             let a = FusedKernel::prepare(&device, &k.chain(&p)).unwrap();
@@ -10161,11 +10189,16 @@ mod fusion_plan_tests {
         )
     }
 
-    /// Submit once and let any fused compile the submit started finish.
+    /// A mock runtime whose compiles land inside the submit that starts them, so a test
+    /// reads what the planner decides on each submit.
+    fn runtime() -> Arc<Runtime> {
+        let device = mock_runtime();
+        device.compile_inline();
+        device
+    }
+
     fn frame(scheme: &mut Scheme) {
         scheme.submit().unwrap();
-        scheme.wait_for_fusion_compiles();
-        scheme.wait_for_specialization_compiles();
     }
 
     fn frames(scheme: &mut Scheme, n: u32) {
@@ -10191,7 +10224,7 @@ mod fusion_plan_tests {
     #[test]
     fn promotes_once_the_structure_settles_and_then_replays() {
         let _pins = pins(false);
-        let device = mock_runtime();
+        let device = runtime();
         let k = kernels(&device);
         let p = parcels(&device, 3);
         let ctx = device.create_context().unwrap();
@@ -10233,7 +10266,7 @@ mod fusion_plan_tests {
     #[test]
     fn a_compiled_fusion_does_not_outlive_its_runtime() {
         let _pins = pins(false);
-        let device = mock_runtime();
+        let device = runtime();
         let runtime = Arc::downgrade(&device.inner);
         {
             let k = kernels(&device);
@@ -10255,7 +10288,7 @@ mod fusion_plan_tests {
     fn a_failed_compile_keeps_the_recorded_dispatches() {
         let _pins = pins(false);
         let _fault = FusionCompileFault::install();
-        let device = mock_runtime();
+        let device = runtime();
         let k = kernels(&device);
         let p = parcels(&device, 3);
         let ctx = device.create_context().unwrap();
@@ -10274,7 +10307,7 @@ mod fusion_plan_tests {
     #[test]
     fn a_structural_change_reverts_and_the_cache_re_promotes() {
         let _pins = pins(false);
-        let device = mock_runtime();
+        let device = runtime();
         let k = kernels(&device);
         let p = parcels(&device, 4);
         let ctx = device.create_context().unwrap();
@@ -10332,6 +10365,7 @@ mod fusion_plan_tests {
             let mut backend = crate::backend::mock::MockBackend::new();
             backend.fp_contraction = contraction;
             let device = Runtime::from_backend(Box::new(backend)).unwrap();
+            device.compile_inline();
             let k = kernels(&device);
             let p = parcels(&device, 3);
             let ctx = device.create_context().unwrap();
@@ -10376,7 +10410,7 @@ mod fusion_plan_tests {
     #[test]
     fn set_node_param_reaches_the_fused_dispatch() {
         let _pins = pins(false);
-        let device = mock_runtime();
+        let device = runtime();
         let k = kernels(&device);
         let p = parcels(&device, 3);
         let ctx = device.create_context().unwrap();
@@ -10410,7 +10444,7 @@ mod fusion_plan_tests {
     #[test]
     fn the_fused_dispatch_specializes_and_a_constituent_param_demotes_it() {
         let _pins = pins(true);
-        let device = mock_runtime();
+        let device = runtime();
         let k = kernels(&device);
         let p = parcels(&device, 3);
         let ctx = device.create_context().unwrap();
@@ -10439,28 +10473,36 @@ mod fusion_plan_tests {
         assert_eq!(scheme.executed_node_count(), 1);
     }
 
-    #[test]
-    fn submitting_until_no_compiles_are_pending_reaches_the_steady_state() {
-        let _pins = pins(true);
-        let device = mock_runtime();
-        let k = kernels(&device);
-        let p = parcels(&device, 3);
-        let ctx = device.create_context().unwrap();
-        let mut scheme = fusing(&ctx);
-        let (a, b) = record_chain(&mut scheme, &k, &p);
-
+    /// Submit `scheme` back to back until nothing is pending; returns how many submits
+    /// that took. The deadline only turns a hang into a failure.
+    fn submit_until_settled(scheme: &mut Scheme) -> u32 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         let mut submits = 0;
         loop {
-            frame(&mut scheme);
+            frame(scheme);
             submits += 1;
             if !scheme.compiles_pending() {
-                break;
+                return submits;
             }
-            assert!(submits < 64, "background compiles never settled");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "background compiles never settled"
+            );
         }
+    }
+
+    /// A fresh fusing chain on `ctx`, submitted back to back until nothing is pending,
+    /// then checked to be fused, specialized and replaying without re-recording.
+    fn settle_chain(ctx: &crate::Context, k: &Kernels, p: &[crate::Buffer]) {
+        let mut scheme = fusing(ctx);
+        let (a, b) = record_chain(&mut scheme, k, p);
+        let submits = submit_until_settled(&mut scheme);
+        assert!(
+            submits >= 4,
+            "settle, plan, promote the plan, promote the fused variant"
+        );
         assert_eq!(statuses(&scheme), vec![FusionRegionStatus::Promoted]);
         assert!(scheme.node_is_specialized(a) && scheme.node_is_specialized(b));
-
         let records = scheme.replay_stats().records;
         frames(&mut scheme, 3);
         assert!(!scheme.compiles_pending());
@@ -10468,9 +10510,46 @@ mod fusion_plan_tests {
     }
 
     #[test]
-    fn turning_fusion_off_runs_the_recorded_ir() {
+    fn submitting_until_no_compiles_are_pending_reaches_the_steady_state() {
+        let _pins = pins(true);
+        let device = mock_runtime();
+        let k = kernels(&device);
+        let p = parcels(&device, 3);
+        let ctx = device.create_context().unwrap();
+        settle_chain(&ctx, &k, &p);
+        settle_chain(&ctx, &k, &p);
+        settle_chain(&device.create_context().unwrap(), &k, &p);
+    }
+
+    #[test]
+    fn submits_run_the_recorded_dispatches_until_the_fused_compile_lands() {
         let _pins = pins(false);
         let device = mock_runtime();
+        let k = kernels(&device);
+        let p = parcels(&device, 3);
+        let ctx = device.create_context().unwrap();
+        let mut scheme = fusing(&ctx);
+        record_chain(&mut scheme, &k, &p);
+        let held = device.hold_compiles();
+        frames(&mut scheme, 2);
+        assert_eq!(statuses(&scheme), vec![FusionRegionStatus::Compiling]);
+        for _ in 0..20 {
+            frame(&mut scheme);
+            assert_eq!(scheme.executed_node_count(), 2, "unfused while the compile is held");
+            assert!(scheme.compiles_pending());
+        }
+        assert_eq!(scheme.replay_stats().records, 1);
+        drop(held);
+        submit_until_settled(&mut scheme);
+        assert_eq!(statuses(&scheme), vec![FusionRegionStatus::Promoted]);
+        assert_eq!(scheme.executed_node_count(), 1);
+        assert_eq!(scheme.replay_stats().fusion_promotions, 1);
+    }
+
+    #[test]
+    fn turning_fusion_off_runs_the_recorded_ir() {
+        let _pins = pins(false);
+        let device = runtime();
         let k = kernels(&device);
         let p = parcels(&device, 3);
         let ctx = device.create_context().unwrap();
@@ -10492,7 +10571,7 @@ mod fusion_plan_tests {
 
     #[test]
     fn a_group_records_with_its_parents_fusion_setting() {
-        let device = mock_runtime();
+        let device = runtime();
         let ctx = device.create_context().unwrap();
         for enabled in [true, false] {
             let mut scheme = Scheme::new(&ctx);
@@ -10511,7 +10590,7 @@ mod fusion_plan_tests {
     #[test]
     fn including_a_fused_child_copies_what_it_recorded() {
         let _pins = pins(false);
-        let device = mock_runtime();
+        let device = runtime();
         let k = kernels(&device);
         let p = parcels(&device, 3);
         let ctx = device.create_context().unwrap();
@@ -10549,7 +10628,7 @@ mod fusion_plan_tests {
     #[test]
     fn a_region_local_temporary_is_elided() {
         let _pins = pins(false);
-        let device = mock_runtime();
+        let device = runtime();
         let k = kernels(&device);
         let p = parcels(&device, 2);
         let ctx = device.create_context().unwrap();
@@ -10603,7 +10682,7 @@ mod fusion_plan_tests {
     #[test]
     fn a_temporary_bound_outside_the_region_keeps_its_storage() {
         let _pins = pins(false);
-        let device = mock_runtime();
+        let device = runtime();
         let k = kernels(&device);
         let p = parcels(&device, 3);
         let ctx = device.create_context().unwrap();
@@ -10644,7 +10723,7 @@ mod fusion_plan_tests {
     #[test]
     fn temporaries_with_disjoint_lifetimes_share_storage() {
         let _pins = pins(false);
-        let device = mock_runtime();
+        let device = runtime();
         let k = kernels(&device);
         let p = parcels(&device, 2);
         let ctx = device.create_context().unwrap();
@@ -10694,7 +10773,7 @@ mod fusion_plan_tests {
     #[test]
     fn temporaries_of_parallel_work_do_not_share() {
         let _pins = pins(false);
-        let device = mock_runtime();
+        let device = runtime();
         let k = kernels(&device);
         let p = parcels(&device, 4);
         let ctx = device.create_context().unwrap();
@@ -10737,7 +10816,7 @@ mod fusion_plan_tests {
     #[test]
     fn temporaries_stay_on_their_scheme() {
         let _pins = pins(false);
-        let device = mock_runtime();
+        let device = runtime();
         let k = kernels(&device);
         let p = parcels(&device, 2);
         let ctx = device.create_context().unwrap();
@@ -10770,7 +10849,7 @@ mod fusion_plan_tests {
     #[test]
     fn storage_follows_the_structure_and_returns_on_drop() {
         let _pins = pins(false);
-        let device = mock_runtime();
+        let device = runtime();
         let k = kernels(&device);
         let p = parcels(&device, 3);
         let ctx = device.create_context().unwrap();

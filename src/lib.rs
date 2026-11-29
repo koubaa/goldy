@@ -646,15 +646,6 @@ pub mod test_support {
         }
     }
 
-    /// Block until every in-flight specialization compile owned by `scheme` has finished.
-    ///
-    /// The predictor compiles variants on worker threads and only swaps them in on a later
-    /// submit; tests that assert a promotion happened by frame N need the compile to have
-    /// landed first.
-    pub fn wait_for_specialization_compiles(scheme: &mut crate::Scheme) {
-        scheme.wait_for_specialization_compiles();
-    }
-
     /// Make every fused compile a scheme starts on this thread fail until dropped.
     pub struct FusionCompileFault {
         _private: (),
@@ -671,16 +662,6 @@ pub mod test_support {
         fn drop(&mut self) {
             crate::validation_env::set_fusion_compile_fault(false);
         }
-    }
-
-    /// Block until every region `scheme` planned has compiled, whether `scheme` or a
-    /// sibling scheme on the same runtime started the compile.
-    ///
-    /// The planner compiles fused pipelines on worker threads and promotes the plan on a
-    /// later submit; tests that assert a promotion happened by frame N need the compiles
-    /// to have landed first.
-    pub fn wait_for_fusion_compiles(scheme: &mut crate::Scheme) {
-        scheme.wait_for_fusion_compiles();
     }
 
     /// Whether a node `scheme` executes binds `buffer`.

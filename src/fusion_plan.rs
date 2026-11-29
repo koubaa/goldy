@@ -54,7 +54,7 @@ use goldy_shader_ir::algebra::{ContractionPrecision, FpContraction, Target};
 use goldy_shader_ir::{FusedDefinition, FusionRejection, KernelDef, KernelId};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 
 /// Whether records of `def` carry a kernel site: a retained definition, no tensor formals.
 pub(crate) fn fusable_kernel(def: &KernelDef) -> bool {
@@ -479,11 +479,10 @@ pub(crate) struct Compiles {
     started: u64,
 }
 
-/// [`Compiles`] behind its lock, with a signal for each compile that lands.
+/// [`Compiles`] behind its lock.
 #[derive(Default)]
 pub(crate) struct CompileCache {
     compiles: Mutex<Compiles>,
-    landed: Condvar,
 }
 
 impl CompileCache {
@@ -491,20 +490,11 @@ impl CompileCache {
         self.compiles.lock().unwrap()
     }
 
-    /// Record `outcome` for `id` and wake every scheme waiting on a compile.
+    /// Record `outcome` for `id`.
     fn land(&self, id: KernelId, outcome: Compiled) {
         let mut compiles = self.lock();
         compiles.running.remove(&id);
         compiles.done.insert(id, outcome);
-        self.landed.notify_all();
-    }
-
-    /// Block until no id in `ids` is compiling, whichever scheme started it.
-    fn wait_for(&self, ids: impl Iterator<Item = KernelId> + Clone) {
-        let mut compiles = self.lock();
-        while ids.clone().any(|id| compiles.running.contains(&id)) {
-            compiles = self.landed.wait(compiles).unwrap();
-        }
     }
 }
 
@@ -654,16 +644,10 @@ impl FusionPlanner {
         }
     }
 
-    /// Whether planned regions are compiling and not yet promoted.
-    pub(crate) fn is_compiling(&self) -> bool {
-        self.phase == Phase::Compiling
-    }
-
-    /// Block until every planned region has compiled, here or in a sibling scheme on
-    /// the same runtime.
-    pub(crate) fn wait_for_compiles(&mut self) {
-        self.join_workers();
-        self.compiles.wait_for(self.regions.iter().map(|r| r.id));
+    /// Whether a later submit may still plan or promote with no structural change in
+    /// between: the plan is not made yet, or its compiles have not all landed.
+    pub(crate) fn is_settling(&self) -> bool {
+        self.phase != Phase::Settled
     }
 
     fn join_workers(&mut self) {
@@ -1085,17 +1069,28 @@ impl FusionPlanner {
             let compiles = Arc::clone(&self.compiles);
             let id = region.id;
             let policy = self.arithmetic;
-            let spawned = std::thread::Builder::new().name("goldy-fuse".into()).spawn(move || {
-                let outcome = if fault {
-                    Err("injected fused compile failure".to_string())
-                } else {
+            #[cfg(test)]
+            let inline = device.compiles_inline();
+            let work = move || {
+                #[cfg(test)]
+                device.pass_compile_gate();
+                // Every scheme planning this region polls until an outcome lands, so even a
+                // panic must land one.
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     program
                         .compile(&device, id, policy)
                         .map(Arc::new)
                         .map_err(|e| format!("{e:#}"))
-                };
+                }))
+                .unwrap_or_else(|_| Err("fused compile panicked".to_string()));
                 compiles.land(id, outcome);
-            });
+            };
+            #[cfg(test)]
+            if inline {
+                work();
+                continue;
+            }
+            let spawned = std::thread::Builder::new().name("goldy-fuse".into()).spawn(work);
             match spawned {
                 Ok(worker) => self.workers.push(worker),
                 Err(err) => self.compiles.land(id, Err(format!("spawn fusion worker: {err}"))),

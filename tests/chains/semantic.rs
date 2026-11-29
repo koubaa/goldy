@@ -14,6 +14,8 @@
 
 #[path = "../common/fusion_proptest.rs"]
 mod fusion_proptest;
+#[path = "../common/settle.rs"]
+mod settle;
 #[path = "../common/submission.rs"]
 mod submission;
 
@@ -556,7 +558,7 @@ fn interpret(
 }
 
 /// Frames each chain runs: settle, plan and compile, promote, then the fused plan.
-const FRAMES: usize = 5;
+const FRAMES: u32 = 5;
 
 /// A fusing scheme against an unfused twin over identical tensors, frame by frame:
 /// byte for byte as recorded, within the host model's bound when relaxed.
@@ -603,7 +605,8 @@ fn twin_case(
     let never = device.capabilities().fp_contraction == FpContraction::Never;
     let mut validated = false;
     let mut previous: Vec<Vec<f32>> = Vec::new();
-    for frame in 1..=FRAMES {
+    let mut frames = settle::Frames::at_least(FRAMES);
+    while let Some(frame) = frames.next(runs.iter().any(|(scheme, _)| scheme.compiles_pending())) {
         let mut read = Vec::new();
         for (scheme, t) in &mut runs {
             let mut sub = scheme.submit().map_err(fail)?;
@@ -612,13 +615,12 @@ fn twin_case(
                 .map(|t| Ok((&mut sub >> t.buffer()).take::<f32>().map_err(fail)?.to_vec()))
                 .collect::<Result<_, TestCaseError>>()?;
             drop(sub);
-            goldy::test_support::wait_for_fusion_compiles(scheme);
             read.push(got);
         }
         if !exact {
             model(&steps, weight, cols, &mut bound);
         }
-        if exact && frame == FRAMES {
+        if exact && frame >= FRAMES {
             let mut state = std::mem::take(&mut previous);
             state.push(weight.clone());
             validated = translation_valid(&runs[0], steps.len(), never, state, &read[0])?;
