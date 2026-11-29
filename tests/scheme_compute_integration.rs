@@ -5095,24 +5095,12 @@ mod imp {
         );
     }
 
-    fn expected_spin_hash(tag: u32, mut iters: u32) -> u32 {
-        let acc0 = tag.wrapping_mul(2_654_435_761).wrapping_add(1_013_904_223);
-        // Binary exponentiation of the affine LCG step `x -> a*x + c (mod 2^32)`
-        // so debug builds verify large iteration counts in O(log iters).
-        let mut mul = 1u32;
-        let mut add = 0u32;
-        let mut cur_a = 1_664_525u32;
-        let mut cur_c = 1_013_904_223u32;
-        while iters > 0 {
-            if iters & 1 != 0 {
-                mul = cur_a.wrapping_mul(mul);
-                add = cur_a.wrapping_mul(add).wrapping_add(cur_c);
-            }
-            cur_c = cur_a.wrapping_mul(cur_c).wrapping_add(cur_c);
-            cur_a = cur_a.wrapping_mul(cur_a);
-            iters >>= 1;
+    fn expected_spin_hash(tag: u32, iters: u32) -> u32 {
+        let mut acc = tag.wrapping_mul(2_654_435_761).wrapping_add(1_013_904_223);
+        for _ in 0..iters {
+            acc = acc.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         }
-        mul.wrapping_mul(acc0).wrapping_add(add)
+        acc
     }
 
     /// Submitting a deposit-backed scheme with a brand-new staging backing (unseen
@@ -5165,14 +5153,14 @@ void cs_main(BufRO<uint> input, Scattered<uint> output) {
                 .expect("warm wait");
         }
 
-        // Calibrate iteration count so a single dispatch genuinely takes ~120-250ms on
-        // this device (fast enough for CI, long enough that a non-blocking submit returns
-        // well before the GPU finishes even under debug/validation layers). Confirm any
-        // reading >= 120ms with a second run so a single VM scheduling spike on shared CI
-        // runners cannot stop calibration at a tiny iteration count.
-        let measure_cal = |n: u32| -> f64 {
+        // Calibrate iteration count so a single dispatch takes ~120-250ms on this device
+        // (fast enough for CI, long enough that a non-blocking submit returns well before
+        // the GPU finishes even under debug/validation layers).
+        let mut iters: u32 = 65_536;
+        let mut cal_ms = 0.0f64;
+        for _ in 0..15 {
             let cal_in = device
-                .acquire_buffer_with_data(&[0u32, n], BufferKind::Scattered)
+                .acquire_buffer_with_data(&[0u32, iters], BufferKind::Scattered)
                 .expect("cal_in");
             let mut s = Scheme::new(&cal_ctx);
             s.node("cal", &pipeline)
@@ -5182,23 +5170,9 @@ void cs_main(BufRO<uint> input, Scattered<uint> output) {
             let t0 = std::time::Instant::now();
             let sub = s.submit().expect("cal submit");
             sub.wait_until_settled().expect("cal wait");
-            t0.elapsed().as_secs_f64() * 1000.0
-        };
-        let mut iters: u32 = 65_536;
-        let mut cal_ms = 0.0f64;
-        for _ in 0..16 {
-            let first_ms = measure_cal(iters);
-            if first_ms >= 120.0 {
-                let confirm_ms = measure_cal(iters);
-                cal_ms = first_ms.min(confirm_ms);
-                if cal_ms >= 120.0 || iters >= 268_435_456 {
-                    break;
-                }
-            } else {
-                cal_ms = first_ms;
-                if iters >= 268_435_456 {
-                    break;
-                }
+            cal_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            if cal_ms >= 120.0 || iters >= 134_217_728 {
+                break;
             }
             iters = iters.saturating_mul(2);
         }
@@ -5252,7 +5226,7 @@ void cs_main(BufRO<uint> input, Scattered<uint> output) {
         assert!(
             !sub1_settled_after_sub2,
             "submit 2 with a brand-new deposit slot_key stalled waiting for sub1 to retire \
-             (sub2 took {sub2_ms:.1}ms vs calibrated GPU work {cal_ms:.1}ms at iters={iters})"
+             (sub2 took {sub2_ms:.1}ms vs calibrated GPU work {cal_ms:.1}ms)"
         );
         assert_eq!(
             allocs_before_sub3, 3,
