@@ -278,8 +278,9 @@ the same shader with the same stable words each compile their own variant; the S
 cache and the driver's PSO cache make the second compile cheap, and device-level sharing is
 listed as a follow-up.
 
-Compile workers write into the cache directly, so a variant that finishes after its site
-lost interest still lands there rather than being dropped.
+A compile hands its variant to the sites holding it, and the scheme files it in the cache
+as they take it, or once it finishes after every site lost interest, so it is not dropped
+either way.
 
 The Slang bytecode disk cache already sits underneath both, keyed on post-transform source
 plus defines, so a cold process still avoids full recompiles.
@@ -337,10 +338,13 @@ fresh site against the universal fused pipeline. Other sites move to their execu
 with their history. Returning to the recorded graph reverses this, and the constituents
 start fresh.
 
-No submit waits for a compile, and on Vulkan, DX12 and CUDA the compile runs without the
-backend lock, so a submit on another thread is not stuck behind one. The flip side is that a
-short run measures the recorded dispatches. A benchmark that wants the steady state keeps
-submitting until `Scheme::compiles_pending` reports nothing outstanding.
+No submit waits for a compile: each submit runs the universal pipeline until the variant
+has landed, and the first submit after that (once its slots are proven) swaps it in. On
+Vulkan, DX12 and CUDA the compile runs without the backend lock, so a submit on another
+thread is not stuck behind one either. The flip side is that a short run measures the
+recorded dispatches. A caller that wants the steady state, such as a benchmark before
+its timed loop, keeps submitting back to back until `Scheme::compiles_pending` reports
+nothing outstanding; it needs no wait or sleep in between.
 
 ### Stages
 
