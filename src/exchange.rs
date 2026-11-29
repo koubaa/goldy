@@ -20,7 +20,9 @@
 //! - **Uploads:** A single [`DepositTransaction`] automatically checks out a settled staging
 //!   backing (or allocates another while earlier submissions remain in flight) from the
 //!   context's `DepositExchangePool`. Bound in-flight depth with [`crate::FrameOrchestrator`]
-//!   instead of creating manual client-side deposit rings.
+//!   instead of creating manual client-side deposit rings, and bind the deposit with
+//!   [`MemoryExchange::bind_deposit_with_depth`] at that depth when its backings, and so
+//!   the slots retained partitions record for them, must not depend on GPU timing.
 //! - **Non-blocking readbacks:** Hold the [`Submission`] receipt across frames, check
 //!   [`Submission::is_settled`], and select `(&mut submission >> &parcel).take::<T>()?` only
 //!   after it settles, dropping the [`crate::HostView`] immediately so later GPU writes never
@@ -47,7 +49,7 @@ use crate::Texture;
 #[cfg(feature = "graphics")]
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use std::ops::{Shl, Shr};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Object-safe per-submission foreign handoff (surface present today).
@@ -405,7 +407,32 @@ impl MemoryExchange {
         target: DepositTarget<'_>,
     ) -> Result<DepositTransaction, GoldyError> {
         let _ = &self.ctx;
-        scheme.register_deposit(target)
+        scheme.register_deposit(target, None)
+    }
+
+    /// Bind a deposit that keeps `depth` staging backings to itself and writes them in turn.
+    ///
+    /// [`Self::bind_deposit`] allocates a backing whenever every earlier one is still in
+    /// flight, so how many backings it ends up with depends on how fast the GPU retires
+    /// submissions, and a retained partition records a slot for each one when it first
+    /// appears. This deposit allocates its backings on its first `depth` writes, and each
+    /// later write reuses the backing written `depth` writes earlier, waiting for the
+    /// submission that consumed it to retire. A scheme kept at most `depth` submissions
+    /// ahead, for example by a [`crate::FrameOrchestrator`] of that depth, never waits
+    /// here, and its retained partitions record their last deposit slot by its `depth`-th
+    /// submit. Other deposits on the context do not use these backings.
+    pub fn bind_deposit_with_depth(
+        &self,
+        scheme: &mut Scheme,
+        target: DepositTarget<'_>,
+        depth: usize,
+    ) -> Result<DepositTransaction, GoldyError> {
+        if depth == 0 {
+            return Err(GoldyError::Validation(
+                "bind_deposit_with_depth requires a depth of at least 1".into(),
+            ));
+        }
+        scheme.register_deposit(target, Some(depth))
     }
 
     /// Bind a device buffer parcel to an eager host-readable sink.
@@ -574,10 +601,21 @@ pub(crate) struct DepositBinding {
     pub(crate) deposit_id: u32,
     pub(crate) capacity: u64,
     pub(crate) affinity: u64,
+    /// Backings kept to this deposit and written in turn ([`MemoryExchange::bind_deposit_with_depth`]).
+    pub(crate) depth: Option<usize>,
+    pub(crate) turn: AtomicUsize,
     pub(crate) pending: Mutex<Option<BufferHandle>>,
     pub(crate) ctx: Context,
     pub(crate) pool: Arc<DepositExchangePool>,
     pub(crate) scheme_alive: Arc<AtomicBool>,
+}
+
+impl Drop for DepositBinding {
+    fn drop(&mut self) {
+        if self.depth.is_some() {
+            self.pool.release_owner(self.affinity);
+        }
+    }
 }
 
 impl DepositBinding {
@@ -621,7 +659,10 @@ impl DepositTransaction {
 
     /// Write `data` into a settled (or newly allocated) physical staging backing.
     ///
-    /// Never waits: if every prior backing is still in flight, allocates another.
+    /// A deposit from [`MemoryExchange::bind_deposit`] never waits: if every prior backing
+    /// is still in flight, it allocates another. One from
+    /// [`MemoryExchange::bind_deposit_with_depth`] writes its next backing in turn and
+    /// waits for that backing's last submission to retire.
     /// Must be called before [`Scheme::submit`] for every deposit referenced this frame.
     pub fn write(&self, offset: u64, data: &[u8]) -> Result<(), GoldyError> {
         if !self.inner.scheme_alive.load(Ordering::Acquire) {
@@ -640,10 +681,16 @@ impl DepositTransaction {
         let handle = if let Some(handle) = *pending {
             handle
         } else {
-            let handle = self
-                .inner
-                .pool
-                .take_or_alloc(&self.inner.ctx, self.inner.capacity, self.inner.affinity)?;
+            let inner = &self.inner;
+            let handle = match inner.depth {
+                Some(depth) => {
+                    let turn = inner.turn.fetch_add(1, Ordering::Relaxed);
+                    inner
+                        .pool
+                        .take_in_turn(&inner.ctx, inner.capacity, inner.affinity, turn, depth)?
+                }
+                None => inner.pool.take_or_alloc(&inner.ctx, inner.capacity, inner.affinity)?,
+            };
             *pending = Some(handle);
             handle
         };

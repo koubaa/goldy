@@ -24,6 +24,8 @@ struct DepositBacking {
     ready_after: TimelineValue,
     claimed: bool,
     last_affinity: u64,
+    /// The deposit that keeps this backing to itself ([`DepositExchangePool::take_in_turn`]).
+    owner: Option<u64>,
 }
 
 /// Shared pool of deposit staging buffers for one [`Context`].
@@ -61,6 +63,55 @@ impl DepositExchangePool {
             }
         }
 
+        self.alloc(ctx, need, affinity, None)
+    }
+
+    /// Checkout backing `turn % depth` of the `depth` backings `affinity` keeps to itself.
+    ///
+    /// The first `depth` turns allocate them. A later turn reuses the backing written
+    /// `depth` turns earlier, waiting for the submission that consumed it to retire.
+    pub(crate) fn take_in_turn(
+        &self,
+        ctx: &Context,
+        need: u64,
+        affinity: u64,
+        turn: usize,
+        depth: usize,
+    ) -> Result<BufferHandle, GoldyError> {
+        let reuse = {
+            let entries = self.lock();
+            let owned: Vec<&DepositBacking> = entries.iter().filter(|e| e.owner == Some(affinity)).collect();
+            if owned.len() < depth {
+                None
+            } else {
+                let backing = owned[turn % depth];
+                if backing.claimed {
+                    return Err(GoldyError::Backend(anyhow::anyhow!(
+                        "deposit backing {} of {depth} is still claimed",
+                        turn % depth
+                    )));
+                }
+                Some((backing.handle, backing.ready_after))
+            }
+        };
+        let Some((handle, ready_after)) = reuse else {
+            return self.alloc(ctx, need, affinity, Some(affinity));
+        };
+        ctx.wait_until(ready_after)?;
+        if let Some(entry) = self.lock().iter_mut().find(|e| e.handle == handle) {
+            entry.claimed = true;
+        }
+        Ok(handle)
+    }
+
+    /// Give the backings `affinity` kept to itself back to every deposit.
+    pub(crate) fn release_owner(&self, affinity: u64) {
+        for entry in self.lock().iter_mut().filter(|e| e.owner == Some(affinity)) {
+            entry.owner = None;
+        }
+    }
+
+    fn alloc(&self, ctx: &Context, need: u64, affinity: u64, owner: Option<u64>) -> Result<BufferHandle, GoldyError> {
         // Scattered buffers are word-structured; odd-length deposits still copy only `need` bytes.
         let capacity = need.next_multiple_of(4);
         let device = ctx.runtime().inner.handle;
@@ -77,6 +128,7 @@ impl DepositExchangePool {
             ready_after: 0,
             claimed: true,
             last_affinity: affinity,
+            owner,
         });
         self.alloc_count.fetch_add(1, Ordering::Relaxed);
         Ok(handle)
@@ -173,7 +225,7 @@ fn pick_settled(
 ) -> Option<usize> {
     let mut best: Option<usize> = None;
     for (i, e) in entries.iter().enumerate() {
-        if e.claimed || e.ready_after > progress || e.capacity < need {
+        if e.claimed || e.owner.is_some() || e.ready_after > progress || e.capacity < need {
             continue;
         }
         if let Some(a) = affinity {

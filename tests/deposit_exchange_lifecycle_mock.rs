@@ -173,6 +173,92 @@ fn inflight_backing_forces_extra_alloc_then_reuses() {
     );
 }
 
+fn scattered_buffer(device: &goldy::Runtime, bytes: u64) -> goldy::Buffer {
+    device
+        .acquire_buffer(
+            bytes,
+            BufferKind::Scattered,
+            Some(4),
+            goldy::types::BufferFlags::empty(),
+            None,
+        )
+        .unwrap()
+}
+
+/// A deposit with a depth allocates a backing on each of its first turns even though the
+/// earlier ones settled, then writes them in turn, so its scheme records once per backing
+/// however quickly submissions retire.
+#[test]
+fn deposit_with_depth_records_once_per_backing() {
+    let _cb = CbReuseOverride::force_enabled();
+    let device = mock_runtime();
+    let ctx = device.create_context().unwrap();
+    let dest = scattered_buffer(&device, 32);
+    let mut scheme = Scheme::new(&ctx);
+    let deposit = MemoryExchange::new(&ctx)
+        .bind_deposit_with_depth(&mut scheme, DepositTarget::buffer(dest.whole(), 32), 3)
+        .unwrap();
+    const N: u64 = 12;
+    for i in 0..N {
+        deposit.write(0, &[i as u8; 32]).unwrap();
+        scheme.submit().unwrap();
+    }
+    assert_eq!(ctx.deposit_staging_alloc_count(), 3);
+    assert_eq!(scheme.deposit_parcel_count(&deposit), 3);
+    assert_eq!(scheme.replay_stats().records, 3);
+    #[cfg(not(feature = "metal"))]
+    assert_eq!(scheme.replay_stats().resubmit_hits, N - 3);
+}
+
+#[test]
+fn deposit_with_depth_keeps_its_backings_until_dropped() {
+    let device = mock_runtime();
+    let ctx = device.create_context().unwrap();
+    let dest_a = scattered_buffer(&device, 32);
+    let dest_b = scattered_buffer(&device, 32);
+
+    let mut scheme_a = Scheme::new(&ctx);
+    let deposit_a = MemoryExchange::new(&ctx)
+        .bind_deposit_with_depth(&mut scheme_a, DepositTarget::buffer(dest_a.whole(), 32), 2)
+        .unwrap();
+    for i in 0..2 {
+        deposit_a.write(0, &[i; 32]).unwrap();
+        scheme_a.submit().unwrap();
+    }
+    assert_eq!(ctx.deposit_staging_alloc_count(), 2);
+
+    let mut scheme_b = Scheme::new(&ctx);
+    let deposit_b = bind_and_write(&mut scheme_b, dest_b.whole(), 32, &[2u8; 32]);
+    assert_eq!(
+        ctx.deposit_staging_alloc_count(),
+        3,
+        "a deposit must not take a backing another deposit keeps"
+    );
+    scheme_b.submit().unwrap();
+
+    drop(deposit_a);
+    drop(scheme_a);
+    deposit_b.write(0, &[3u8; 32]).unwrap();
+    let mut scheme_c = Scheme::new(&ctx);
+    let _deposit_c = bind_and_write(&mut scheme_c, dest_a.whole(), 32, &[4u8; 32]);
+    assert_eq!(
+        ctx.deposit_staging_alloc_count(),
+        3,
+        "a dropped deposit's backings return to the pool"
+    );
+}
+
+#[test]
+fn deposit_with_zero_depth_is_rejected() {
+    let device = mock_runtime();
+    let ctx = device.create_context().unwrap();
+    let dest = scattered_buffer(&device, 32);
+    let mut scheme = Scheme::new(&ctx);
+    assert!(MemoryExchange::new(&ctx)
+        .bind_deposit_with_depth(&mut scheme, DepositTarget::buffer(dest.whole(), 32), 0)
+        .is_err());
+}
+
 #[test]
 fn best_fit_reuses_larger_backing_and_rejects_undersized() {
     let device = mock_runtime();

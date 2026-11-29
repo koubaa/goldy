@@ -1799,6 +1799,7 @@ impl Scheme {
     pub(crate) fn register_deposit(
         &mut self,
         target: DepositTarget<'_>,
+        depth: Option<usize>,
     ) -> Result<crate::exchange::DepositTransaction, GoldyError> {
         self.mark_structure_dirty();
         let deposit_id = u32::try_from(self.desc.deposits.len()).expect("deposit id overflow");
@@ -1938,6 +1939,8 @@ impl Scheme {
             deposit_id,
             capacity,
             affinity: crate::deposit_pool::next_deposit_affinity(),
+            depth,
+            turn: std::sync::atomic::AtomicUsize::new(0),
             pending: Mutex::new(None),
             ctx: self.ctx.clone(),
             pool: Arc::clone(self.ctx.deposit_pool()),
