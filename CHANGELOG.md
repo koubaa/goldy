@@ -378,10 +378,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   compile, so a scheme warming more distinct variants in one submit lost the ones
   evicted in between and warmed them again, and a site joined another site's compile
   only while it was still running. Which variants survived depended on the order the
-  workers finished in, and a scheme warming more variants than the cache holds could
-  keep losing and re-warming them. A compile now hands its variant to the sites holding
-  it, the scheme files it in the cache as they collect it, and a site joins any compile
-  of the same variant a site still holds, finished or not.
+  workers finished in, so how many submits a scheme took to settle varied from run to
+  run even when every compile had finished before the next submit. A compile now hands
+  its variant to the sites holding it, the scheme files it in the cache as they collect
+  it, and a site joins any compile of the same variant a site still holds, finished or
+  not. A scheme whose compiles finish between submits now takes the same submits to
+  settle on every run.
 
 - **Exact fusion keeps functions apart** — a semantic region under `MatchRecorded` left
   `exp`, `log`, `sqrt`, `sin` and `cos` unmarked, so the device could simplify one with
