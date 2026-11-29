@@ -5156,7 +5156,6 @@ void cs_main(BufRO<uint> input, Scattered<uint> output) {
         // Calibrate iteration count so a single dispatch takes ~120-250ms on this device
         // (fast enough for CI, long enough that a non-blocking submit returns well before
         // the GPU finishes even under debug/validation layers).
-        let stall_trace = std::env::var_os("GOLDY_STALL_TRACE").is_some();
         let mut iters: u32 = 65_536;
         let mut cal_ms = 0.0f64;
         for _ in 0..15 {
@@ -5172,9 +5171,6 @@ void cs_main(BufRO<uint> input, Scattered<uint> output) {
             let sub = s.submit().expect("cal submit");
             sub.wait_until_settled().expect("cal wait");
             cal_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            if stall_trace {
-                eprintln!("[STALL_TRACE] cal iters={iters} cal_ms={cal_ms:.2}ms");
-            }
             if cal_ms >= 120.0 || iters >= 134_217_728 {
                 break;
             }
@@ -5200,18 +5196,8 @@ void cs_main(BufRO<uint> input, Scattered<uint> output) {
             .dispatch(1, 1, 1);
 
         // Frame 1: records slot_key #0 and leaves GPU busy for ~cal_ms.
-        let t_f1 = std::time::Instant::now();
         deposit.write(0, bytemuck::cast_slice(&[1u32, iters])).expect("write 1");
-        let w1_ms = t_f1.elapsed().as_secs_f64() * 1000.0;
-        let t_s1 = std::time::Instant::now();
         let sub1 = scheme.submit().expect("submit 1");
-        let s1_ms = t_s1.elapsed().as_secs_f64() * 1000.0;
-        if stall_trace {
-            eprintln!(
-                "[STALL_TRACE] frame1 w1={w1_ms:.2}ms sub1={s1_ms:.2}ms settled={}",
-                sub1.is_settled()
-            );
-        }
         assert_eq!(ctx.deposit_staging_alloc_count(), 1);
         assert!(
             !sub1.is_settled(),
@@ -5220,10 +5206,7 @@ void cs_main(BufRO<uint> input, Scattered<uint> output) {
 
         // Frame 2: deposit allocates a fresh backing (#2) because sub1 is still in flight.
         // Recording this brand-new slot_key must NOT block waiting for sub1 to retire.
-        let t_w2 = std::time::Instant::now();
         deposit.write(0, bytemuck::cast_slice(&[2u32, iters])).expect("write 2");
-        let w2_ms = t_w2.elapsed().as_secs_f64() * 1000.0;
-        let sub1_settled_after_w2 = sub1.is_settled();
         assert_eq!(
             ctx.deposit_staging_alloc_count(),
             2,
@@ -5233,12 +5216,6 @@ void cs_main(BufRO<uint> input, Scattered<uint> output) {
         let _sub2 = scheme.submit().expect("submit 2");
         let sub2_ms = t2.elapsed().as_secs_f64() * 1000.0;
         let sub1_settled_after_sub2 = sub1.is_settled();
-        if stall_trace {
-            eprintln!(
-                "[STALL_TRACE] frame2 w2={w2_ms:.2}ms sub1_after_w2={sub1_settled_after_w2} \
-                 sub2={sub2_ms:.2}ms sub1_after_sub2={sub1_settled_after_sub2} cal={cal_ms:.2}ms"
-            );
-        }
 
         // Frame 3: if submit 2 did not drain sub1, both backings #1 and #2 are still in flight
         // so deposit.write allocates backing #3 and overlaps all three submissions.

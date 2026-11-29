@@ -139,8 +139,6 @@ impl PendingSubmit for MetalCommitPendingSubmit {
             let gpu_timing = self.gpu_timing;
             let log_kind = self.log_kind;
             let commit_instant = self.compute_commit_instant;
-            let stall_trace = std::env::var_os("GOLDY_STALL_TRACE").is_some();
-            let t_commit_exec = Instant::now();
             let handler = ConcreteBlock::new(move |cb: &mtl::CommandBufferRef| {
                 let status = cb.status();
                 if status != mtl::MTLCommandBufferStatus::Completed {
@@ -149,10 +147,8 @@ impl PendingSubmit for MetalCommitPendingSubmit {
                         "GPU command buffer ({log_kind}, timeline={signal_value}) finished with status={status:?}: {description}"
                     );
                 }
-                let need_gpu_times = stall_trace
-                    || gpu_timing.is_some()
-                    || commit_instant.is_some()
-                    || crate::gpu_profiler::gpu_profile_enabled();
+                let need_gpu_times =
+                    gpu_timing.is_some() || commit_instant.is_some() || crate::gpu_profiler::gpu_profile_enabled();
                 if need_gpu_times {
                     let (gpu_start, gpu_end): (f64, f64) = unsafe {
                         (
@@ -164,13 +160,6 @@ impl PendingSubmit for MetalCommitPendingSubmit {
                         timing.record_interval_secs(gpu_start, gpu_end);
                     }
                     let gpu_ms = (gpu_end - gpu_start) * 1000.0;
-                    if stall_trace {
-                        let wall_ms = t_commit_exec.elapsed().as_secs_f64() * 1000.0;
-                        eprintln!(
-                            "[STALL_TRACE] cb_done kind={log_kind} sig={signal_value} \
-                             wall={wall_ms:.2}ms gpu={gpu_ms:.2}ms gpu_start={gpu_start:.6} gpu_end={gpu_end:.6}"
-                        );
-                    }
                     if let Some(start) = commit_instant {
                         let cpu_lifetime = start.elapsed();
                         tracing::debug!(
@@ -192,15 +181,7 @@ impl PendingSubmit for MetalCommitPendingSubmit {
             );
             {
                 let _commit = crate::tracy_zone!("goldy.submit_worker.mtl.execute_and_signal");
-                let t_c = Instant::now();
                 command_buffer_ref.commit();
-                if stall_trace {
-                    let c_ms = t_c.elapsed().as_secs_f64() * 1000.0;
-                    eprintln!(
-                        "[STALL_TRACE] cb_commit kind={} sig={signal_value} commit_call={c_ms:.2}ms",
-                        self.log_kind
-                    );
-                }
             }
 
             Ok(())

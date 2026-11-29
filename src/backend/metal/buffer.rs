@@ -247,13 +247,9 @@ pub(super) fn create(
     let handle = state.next_buffer_handle;
     state.next_buffer_handle += 1;
 
-    let stall_trace = std::env::var_os("GOLDY_STALL_TRACE").is_some();
-    let t_alloc = std::time::Instant::now();
     let (buffer, is_device_allocated, placement) =
         allocate_mtl_storage_buffer(state, device_handle, size, access, flags)?;
-    let alloc_ms = t_alloc.elapsed().as_secs_f64() * 1000.0;
 
-    let t_insert = std::time::Instant::now();
     insert_buffer_common(
         state,
         device_handle,
@@ -269,15 +265,6 @@ pub(super) fn create(
         None,
         None,
     )?;
-    if stall_trace {
-        let insert_ms = t_insert.elapsed().as_secs_f64() * 1000.0;
-        if alloc_ms >= 1.0 || insert_ms >= 1.0 {
-            eprintln!(
-                "[STALL_TRACE] buffer::create handle={handle:?} size={size} flags={flags:?} \
-                 placement={placement:?} alloc={alloc_ms:.2}ms insert={insert_ms:.2}ms"
-            );
-        }
-    }
 
     Ok(handle)
 }
