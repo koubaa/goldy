@@ -343,8 +343,8 @@ pub(super) fn run_prologue_for_device(
     device_handle: super::DeviceHandle,
     ld: &LogicalDevice,
     staging_data: &[u32],
-    completed: TimelineValue,
 ) -> Result<u32> {
+    let completed = super::context::device_retired(state, device_handle);
     let mut ft = ld.frame_table.lock().unwrap();
     ft.run_prologue(staging_data, completed, |tok| {
         const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);

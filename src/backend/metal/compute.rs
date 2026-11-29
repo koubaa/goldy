@@ -407,6 +407,111 @@ fn summarise_commands<'a>(commands: impl Iterator<Item = &'a super::super::GpuCo
     (dispatch_count, pipeline_names)
 }
 
+/// Compile a compute shader stage (if uncached) and build its `MTLComputePipelineState`
+/// off the backend lock.
+pub(super) fn prepare_unlocked(
+    state: &MetalState,
+    compute_shader: ShaderHandle,
+    debug_name: Option<&str>,
+) -> Option<crate::backend::UnlockedComputePrepare> {
+    struct ComputeCompileInputs {
+        slang_source: String,
+        search_paths: Vec<String>,
+        defines: Vec<(String, String)>,
+        layout_checks: Vec<crate::slang::OwnedLayoutCheck>,
+        optimization_level: crate::types::OptimizationLevel,
+    }
+
+    let shader = state.shaders.get(&compute_shader)?;
+    if shader.stage_slot_remaps.contains_key(&SlangStage::Compute) {
+        return None;
+    }
+    let ld = state.devices.get(&shader.device_handle)?;
+    let mtl_dev = ld.device.clone();
+    let supports_raytracing = ld.device.supports_raytracing();
+    let compiler = state.slang_compiler.clone();
+    let existing_library = shader.compute_library.clone();
+    let shader_debug_name = debug_name
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("compute_shader#{compute_shader}"));
+
+    let compile_inputs = if existing_library.is_none() {
+        Some(ComputeCompileInputs {
+            slang_source: shader.slang_source.clone(),
+            search_paths: shader.search_paths.clone(),
+            defines: shader.defines.clone(),
+            layout_checks: shader.layout_checks.clone(),
+            optimization_level: shader.optimization_level,
+        })
+    } else {
+        None
+    };
+
+    Some(Box::new(move || {
+        autoreleasepool(|| {
+            let (compiled_library, reflection, clear_layout_checks) = if let Some(inputs) = compile_inputs {
+                let compiler = match compiler {
+                    Some(c) => c,
+                    None => Arc::new(crate::slang::SlangCompiler::new().context("Failed to create Slang compiler")?),
+                };
+                let search_path_refs: Vec<&str> = inputs.search_paths.iter().map(String::as_str).collect();
+                let mut extra_defines: Vec<(&str, &str)> =
+                    inputs.defines.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                if extra_defines.iter().all(|(k, _)| *k != "GOLDY_RAY_QUERY") && supports_raytracing {
+                    extra_defines.push(("GOLDY_RAY_QUERY", "1"));
+                }
+                let compile_desc = shared::ShaderStageCompileDesc {
+                    slang_source: &inputs.slang_source,
+                    search_paths: &search_path_refs,
+                    entry_point: "cs_main",
+                    stage: SlangStage::Compute,
+                    extra_defines: &extra_defines,
+                    layout_checks: &inputs.layout_checks,
+                    optimization_level: inputs.optimization_level,
+                };
+                let (library, reflection) =
+                    super::shader::compile_stage_with_reflection(&compiler, &mtl_dev, &compile_desc)?;
+                let reflection = reflection.map(|mut r| {
+                    if r.push_constant_categories.is_empty() {
+                        r.push_constant_categories =
+                            crate::slang::virtual_main::extract_push_constant_categories(&inputs.slang_source);
+                    }
+                    r
+                });
+                (Some(library), reflection, !inputs.layout_checks.is_empty())
+            } else {
+                (None, None, false)
+            };
+
+            let library_ref = compiled_library
+                .as_ref()
+                .or(existing_library.as_ref())
+                .expect("compute library must exist");
+            library_ref.set_label(&shader_debug_name);
+
+            let function = library_ref
+                .get_function("cs_main", None)
+                .map_err(|e| anyhow::anyhow!("Failed to get compute function: {}", e))?;
+            function.set_label(&shader_debug_name);
+
+            let desc = mtl::ComputePipelineDescriptor::new();
+            desc.set_label(&shader_debug_name);
+            desc.set_compute_function(Some(&function));
+            let pipeline = mtl_dev
+                .new_compute_pipeline_state(&desc)
+                .map_err(|e| anyhow::anyhow!("Failed to create compute pipeline: {}", e))?;
+
+            Ok(Box::new(super::types::PreparedComputePipeline {
+                library: compiled_library,
+                reflection,
+                clear_layout_checks,
+                pipeline,
+                shader_debug_name,
+            }) as Box<dyn std::any::Any + Send>)
+        })
+    }))
+}
+
 /// Create a compute pipeline.
 pub(super) fn create(
     state: &mut MetalState,
@@ -414,12 +519,58 @@ pub(super) fn create(
     compute_shader: ShaderHandle,
     debug_name: Option<&str>,
 ) -> Result<ComputePipelineHandle> {
-    super::shader::ensure_stage_compiled(state, compute_shader, SlangStage::Compute)?;
+    let prepared = state.prepared_compute_pipelines.remove(&compute_shader);
+    let (pipeline, shader_debug_name) = if let Some(prepared) = prepared {
+        state.devices.get(&device_handle).context("Invalid device handle")?;
+        let shader = state
+            .shaders
+            .get_mut(&compute_shader)
+            .context("Invalid compute shader")?;
+        if shader.compute_library.is_none() {
+            shader.compute_library = prepared.library;
+        }
+        if shader.reflection.is_none() {
+            shader.reflection = prepared.reflection;
+        }
+        if prepared.clear_layout_checks {
+            shader.layout_checks.clear();
+        }
+        (prepared.pipeline, prepared.shader_debug_name)
+    } else {
+        super::shader::ensure_stage_compiled(state, compute_shader, SlangStage::Compute)?;
 
-    let logical_device = state.devices.get(&device_handle).context("Invalid device handle")?;
+        let logical_device = state.devices.get(&device_handle).context("Invalid device handle")?;
+        let shader = state.shaders.get(&compute_shader).context("Invalid compute shader")?;
+
+        let library = shader
+            .compute_library
+            .as_ref()
+            .expect("compute library must be compiled before pipeline creation");
+
+        let shader_debug_name = debug_name
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("compute_shader#{compute_shader}"));
+
+        library.set_label(&shader_debug_name);
+
+        let function = library
+            .get_function("cs_main", None)
+            .map_err(|e| anyhow::anyhow!("Failed to get compute function: {}", e))?;
+        function.set_label(&shader_debug_name);
+
+        // Build via descriptor so the PSO itself carries the human-readable label
+        // (visible in Instruments / Xcode Metal Debugger).
+        let desc = mtl::ComputePipelineDescriptor::new();
+        desc.set_label(&shader_debug_name);
+        desc.set_compute_function(Some(&function));
+        let pipeline = logical_device
+            .device
+            .new_compute_pipeline_state(&desc)
+            .map_err(|e| anyhow::anyhow!("Failed to create compute pipeline: {}", e))?;
+        (pipeline, shader_debug_name)
+    };
 
     let shader = state.shaders.get(&compute_shader).context("Invalid compute shader")?;
-
     let workgroup_size = parse_numthreads(&shader.slang_source).unwrap_or_else(|| {
         tracing::warn!(
             "Could not parse [numthreads] annotation for compute shader {}; \
@@ -430,41 +581,14 @@ pub(super) fn create(
         DEFAULT_WORKGROUP
     });
 
-    let library = shader
-        .compute_library
+    let (cats, strides) = shader
+        .reflection
         .as_ref()
-        .expect("compute library must be compiled before pipeline creation");
-
-    let shader_debug_name = debug_name
-        .map(str::to_owned)
-        .unwrap_or_else(|| format!("compute_shader#{compute_shader}"));
-
-    library.set_label(&shader_debug_name);
-
-    let function = library
-        .get_function("cs_main", None)
-        .map_err(|e| anyhow::anyhow!("Failed to get compute function: {}", e))?;
-    function.set_label(&shader_debug_name);
-
-    // Build via descriptor so the PSO itself carries the human-readable label
-    // (visible in Instruments / Xcode Metal Debugger).
-    let desc = mtl::ComputePipelineDescriptor::new();
-    desc.set_label(&shader_debug_name);
-    desc.set_compute_function(Some(&function));
-    let pipeline = logical_device
-        .device
-        .new_compute_pipeline_state(&desc)
-        .map_err(|e| anyhow::anyhow!("Failed to create compute pipeline: {}", e))?;
+        .map(|r| (r.push_constant_categories.clone(), r.binding_element_strides.clone()))
+        .unwrap_or_default();
 
     let handle = state.next_compute_pipeline_handle;
     state.next_compute_pipeline_handle += 1;
-
-    let (cats, strides) = state
-        .shaders
-        .get(&compute_shader)
-        .and_then(|s| s.reflection.as_ref())
-        .map(|r| (r.push_constant_categories.clone(), r.binding_element_strides.clone()))
-        .unwrap_or_default();
 
     state.compute_pipelines.insert(
         handle,
@@ -1607,12 +1731,6 @@ fn submit_inner(
 
     let device_handle = super::context::context_device(state, ctx);
 
-    let completed = state
-        .contexts
-        .get(&ctx)
-        .map(|sc_arc| sc_arc.lock().unwrap().timeline_event.as_ref().signaled_value())
-        .unwrap_or(0);
-
     let prologue_row = if let Some(data) = super::frame_table::extract_staging_from_commands(commands) {
         let ld = state.devices.get(&device_handle).context("Invalid device handle")?;
         Some(super::frame_table::run_prologue_for_device(
@@ -1620,7 +1738,6 @@ fn submit_inner(
             device_handle,
             ld,
             &data,
-            completed,
         )?)
     } else {
         None
@@ -1800,12 +1917,6 @@ fn submit_graph_inner(
 
     let device_handle = super::context::context_device(state, ctx);
 
-    let completed = state
-        .contexts
-        .get(&ctx)
-        .map(|sc_arc| sc_arc.lock().unwrap().timeline_event.as_ref().signaled_value())
-        .unwrap_or(0);
-
     let pure_compute_no_upload = commands.iter().all(|c| match c {
         GraphCommand::Compute(gc) => !matches!(
             gc,
@@ -1839,7 +1950,6 @@ fn submit_graph_inner(
                     device_handle,
                     ld,
                     data,
-                    completed,
                 )?)
             }
         } else {
@@ -1848,7 +1958,6 @@ fn submit_graph_inner(
                 device_handle,
                 ld,
                 data,
-                completed,
             )?)
         }
     } else {
@@ -1948,7 +2057,6 @@ fn submit_graph_inner(
                                 device_handle,
                                 ld,
                                 &render_staging,
-                                completed,
                             )?);
                         }
                     }
@@ -2551,15 +2659,14 @@ pub(super) fn try_resubmit_retained(
             return Ok(None);
         };
         if let Some(ref pure_compute) = g.pure_compute {
-            let completed = sc.timeline_event.as_ref().signaled_value();
-            let gpu_idle = sc.last_committed_timeline.is_none_or(|last| completed >= last);
+            let sc_completed = sc.timeline_event.as_ref().signaled_value();
+            let gpu_idle = sc.last_committed_timeline.is_none_or(|last| sc_completed >= last);
             Ok((
                 Arc::clone(pure_compute),
                 g.compiled_tape.clone(),
                 Arc::clone(&g.last_submitted_seq),
                 g.persistent_row,
                 g.staging_data.clone(),
-                completed,
                 gpu_idle,
                 sc.timeline_waiter.clone(),
                 sc.timeline_event.clone(),
@@ -2581,7 +2688,6 @@ pub(super) fn try_resubmit_retained(
             last_submitted_seq,
             persistent_row,
             staging_data,
-            completed,
             gpu_idle,
             waiter,
             timeline_event,
@@ -2605,7 +2711,6 @@ pub(super) fn try_resubmit_retained(
                     device_handle,
                     &ld,
                     data,
-                    completed,
                 )?)
             } else {
                 None

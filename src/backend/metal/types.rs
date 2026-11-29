@@ -1747,6 +1747,15 @@ pub(crate) type SharedLogicalDevice = Arc<LogicalDevice>;
 /// submitting context rather than all of `MetalState` (phase 5).
 pub(crate) type SharedMetalSubmissionContext = Arc<Mutex<MetalSubmissionContext>>;
 
+/// Compute library + PSO built off the backend lock by `MetalBackend::unlocked_compute_prepare`.
+pub(super) struct PreparedComputePipeline {
+    pub library: Option<Library>,
+    pub reflection: Option<crate::slang::ShaderReflection>,
+    pub clear_layout_checks: bool,
+    pub pipeline: MTLComputePipelineState,
+    pub shader_debug_name: String,
+}
+
 /// Consolidated Metal backend state.
 /// Holds all resources and state for the Metal backend.
 pub(super) struct MetalState {
@@ -1770,6 +1779,7 @@ pub(super) struct MetalState {
     pub next_pipeline_handle: PipelineHandle,
     pub compute_pipelines: std::collections::HashMap<ComputePipelineHandle, ComputePipelineState>,
     pub next_compute_pipeline_handle: ComputePipelineHandle,
+    pub prepared_compute_pipelines: std::collections::HashMap<ShaderHandle, PreparedComputePipeline>,
     pub render_targets: std::collections::HashMap<RenderTargetHandle, RenderTargetState>,
     pub next_render_target_handle: RenderTargetHandle,
     pub surfaces: std::collections::HashMap<SurfaceHandle, SurfaceState>,
@@ -1782,18 +1792,20 @@ pub(super) struct MetalState {
     pub next_accel_handle: AccelerationStructureHandle,
     /// `None` after release via [`crate::runtime::Runtime::release_idle_shader_compiler`].
     /// Re-created automatically on demand when a shader must be lazily compiled.
-    pub slang_compiler: Option<crate::slang::SlangCompiler>,
+    pub slang_compiler: Option<Arc<crate::slang::SlangCompiler>>,
     pub validation: crate::Validation,
 }
 
 impl MetalState {
     #[inline]
-    pub(super) fn slang_compiler_mut_or_init(&mut self) -> anyhow::Result<&mut crate::slang::SlangCompiler> {
+    pub(super) fn slang_compiler_or_init(&mut self) -> anyhow::Result<Arc<crate::slang::SlangCompiler>> {
         use anyhow::Context;
         if self.slang_compiler.is_none() {
-            self.slang_compiler = Some(crate::slang::SlangCompiler::new().context("Failed to create Slang compiler")?);
+            self.slang_compiler = Some(Arc::new(
+                crate::slang::SlangCompiler::new().context("Failed to create Slang compiler")?,
+            ));
         }
-        Ok(self.slang_compiler.as_mut().expect("just set"))
+        Ok(Arc::clone(self.slang_compiler.as_ref().expect("just set")))
     }
 }
 

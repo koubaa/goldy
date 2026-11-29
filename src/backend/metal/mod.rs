@@ -233,6 +233,7 @@ impl MetalBackend {
                 next_pipeline_handle: 1,
                 compute_pipelines: std::collections::HashMap::new(),
                 next_compute_pipeline_handle: 1,
+                prepared_compute_pipelines: std::collections::HashMap::new(),
                 render_targets: std::collections::HashMap::new(),
                 next_render_target_handle: 1,
                 surfaces: std::collections::HashMap::new(),
@@ -243,7 +244,7 @@ impl MetalBackend {
                 next_sampler_handle: 1,
                 accels: crate::observer::ObservableTable::with_scope(|a| a.device_handle),
                 next_accel_handle: 1,
-                slang_compiler: Some(slang_compiler),
+                slang_compiler: Some(std::sync::Arc::new(slang_compiler)),
                 validation,
             },
         })
@@ -507,6 +508,15 @@ impl GpuBackend for MetalBackend {
         buffer::write(&self.state, buffer, offset, data)
     }
 
+    fn write_buffer_start(
+        &mut self,
+        buffer: BufferHandle,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<Option<super::BufferOpWait>> {
+        buffer::write_start(&self.state, buffer, offset, data)
+    }
+
     fn buffer_size(&self, buffer: BufferHandle) -> u64 {
         buffer::size(&self.state, buffer)
     }
@@ -641,6 +651,16 @@ impl GpuBackend for MetalBackend {
         buffer::clear(&self.state, device, buffer, offset, size)
     }
 
+    fn clear_buffer_start(
+        &mut self,
+        device: DeviceHandle,
+        buffer: BufferHandle,
+        offset: u64,
+        size: u64,
+    ) -> Result<Option<super::BufferOpWait>> {
+        buffer::clear_start(&self.state, device, buffer, offset, size)
+    }
+
     fn create_shader_with_paths(
         &mut self,
         device: DeviceHandle,
@@ -671,6 +691,7 @@ impl GpuBackend for MetalBackend {
     }
 
     fn destroy_shader(&mut self, shader: ShaderHandle) {
+        self.state.prepared_compute_pipelines.remove(&shader);
         shader::destroy(&self.state.devices, &mut self.state.shaders, shader);
     }
 
@@ -923,6 +944,22 @@ impl GpuBackend for MetalBackend {
 
     fn surface_set_present_mode(&mut self, surface: SurfaceHandle, mode: crate::types::PresentMode) -> Result<()> {
         surface::set_present_mode(&mut self.state, surface, mode)
+    }
+
+    fn unlocked_compute_prepare(
+        &self,
+        shader: ShaderHandle,
+        debug_name: Option<&str>,
+    ) -> Option<super::UnlockedComputePrepare> {
+        compute::prepare_unlocked(&self.state, shader, debug_name)
+    }
+
+    fn seed_compute_pipeline(&mut self, shader: ShaderHandle, prepared: Box<dyn std::any::Any + Send>) -> Result<()> {
+        let prepared = prepared
+            .downcast::<types::PreparedComputePipeline>()
+            .map_err(|_| anyhow::anyhow!("Metal: foreign prepared compute pipeline"))?;
+        self.state.prepared_compute_pipelines.insert(shader, *prepared);
+        Ok(())
     }
 
     fn create_compute_pipeline(

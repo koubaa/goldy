@@ -1150,6 +1150,10 @@ pub(crate) trait GpuBackendTimelineWait {
 /// See [`GpuBackend::unlocked_compute_prepare`].
 pub(crate) type UnlockedComputePrepare = Box<dyn FnOnce() -> Result<Box<dyn std::any::Any + Send>> + Send>;
 
+/// Blocking wait work a backend hands out so imperative buffer operations can
+/// release the backend mutex before waiting for GPU completion.
+pub(crate) type BufferOpWait = Box<dyn FnOnce() + Send>;
+
 /// GPU backend trait - implemented by Vulkan, Metal, DX12.
 #[allow(private_bounds)]
 pub(crate) trait GpuBackend:
@@ -1266,6 +1270,16 @@ pub(crate) trait GpuBackend:
 
     fn destroy_buffer(&mut self, buffer: BufferHandle);
     fn write_buffer(&mut self, buffer: BufferHandle, offset: u64, data: &[u8]) -> Result<()>;
+    /// Start an imperative buffer write while holding the backend lock, returning
+    /// optional blocking wait work to run **after** releasing the lock.
+    ///
+    /// Backends whose imperative write commits a queue-ordered blit and waits for
+    /// completion (e.g. Metal) override this so waiting on a busy queue does not
+    /// pin the global backend lock.
+    fn write_buffer_start(&mut self, buffer: BufferHandle, offset: u64, data: &[u8]) -> Result<Option<BufferOpWait>> {
+        self.write_buffer(buffer, offset, data)?;
+        Ok(None)
+    }
     /// Allocate a persistently mapped READBACK staging buffer for host-claim staging (no bindless slot).
     fn alloc_readback_buffer(&mut self, device: DeviceHandle, size: u64) -> Result<BufferHandle>;
     /// Read bytes from a buffer created by [`Self::alloc_readback_buffer`].
@@ -1351,6 +1365,18 @@ pub(crate) trait GpuBackend:
 
     /// Fill buffer region with zeros. If size is 0, clears from offset to end of buffer.
     fn clear_buffer(&mut self, device: DeviceHandle, buffer: BufferHandle, offset: u64, size: u64) -> Result<()>;
+    /// Start an imperative buffer clear while holding the backend lock, returning
+    /// optional blocking wait work to run **after** releasing the lock.
+    fn clear_buffer_start(
+        &mut self,
+        device: DeviceHandle,
+        buffer: BufferHandle,
+        offset: u64,
+        size: u64,
+    ) -> Result<Option<BufferOpWait>> {
+        self.clear_buffer(device, buffer, offset, size)?;
+        Ok(None)
+    }
     fn buffer_size(&self, buffer: BufferHandle) -> u64;
 
     /// Bytes reserved for this buffer (>= [`Self::buffer_size`]). Used for oversize reservations.
@@ -1813,7 +1839,11 @@ pub(crate) trait GpuBackend:
     /// runs the job with the backend mutex released and hands its output to
     /// [`Self::seed_compute_pipeline`] before [`Self::create_compute_pipeline`]. `None`
     /// (the default) leaves all the work to `create_compute_pipeline`.
-    fn unlocked_compute_prepare(&self, _shader: ShaderHandle) -> Option<UnlockedComputePrepare> {
+    fn unlocked_compute_prepare(
+        &self,
+        _shader: ShaderHandle,
+        _debug_name: Option<&str>,
+    ) -> Option<UnlockedComputePrepare> {
         None
     }
 

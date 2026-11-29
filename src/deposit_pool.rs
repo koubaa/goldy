@@ -97,10 +97,16 @@ impl DepositExchangePool {
         offset: u64,
         data: &[u8],
     ) -> Result<(), GoldyError> {
-        let result = {
-            let mut backend = ctx.runtime().inner.backend.lock().unwrap();
-            backend.write_buffer(handle, offset, data)
-        };
+        let result = (|| -> anyhow::Result<()> {
+            let wait = {
+                let mut backend = ctx.runtime().inner.backend.lock().unwrap();
+                backend.write_buffer_start(handle, offset, data)?
+            };
+            if let Some(wait) = wait {
+                wait();
+            }
+            Ok(())
+        })();
         result.map_err(|e| ctx.classify(e))
     }
 

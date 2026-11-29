@@ -376,8 +376,14 @@ impl Allocation {
         if data.is_empty() {
             return Ok(());
         }
-        let mut backend = self.backend.lock().unwrap();
-        backend.write_buffer(self.handle, offset, data)
+        let wait = {
+            let mut backend = self.backend.lock().unwrap();
+            backend.write_buffer_start(self.handle, offset, data)?
+        };
+        if let Some(wait) = wait {
+            wait();
+        }
+        Ok(())
     }
 
     /// Write typed data to the buffer (packed for [`crate::GpuType`] elements).
@@ -560,8 +566,14 @@ impl Allocation {
 
     /// Clear the buffer (fill with zeros) from offset for size bytes.
     pub fn clear(&self, device: &Runtime, offset: u64, size: u64) -> Result<()> {
-        let mut backend = self.backend.lock().unwrap();
-        backend.clear_buffer(device.inner.handle, self.handle, offset, size)
+        let wait = {
+            let mut backend = self.backend.lock().unwrap();
+            backend.clear_buffer_start(device.inner.handle, self.handle, offset, size)?
+        };
+        if let Some(wait) = wait {
+            wait();
+        }
+        Ok(())
     }
 
     /// Create a view into a sub-region of this buffer.
@@ -712,13 +724,19 @@ impl BufferView {
                 self.size
             );
         }
-        let mut backend = self.backend.lock().unwrap();
-        backend.clear_buffer(
-            device.inner.handle,
-            self.parent_handle,
-            self.offset + offset,
-            clear_size,
-        )
+        let wait = {
+            let mut backend = self.backend.lock().unwrap();
+            backend.clear_buffer_start(
+                device.inner.handle,
+                self.parent_handle,
+                self.offset + offset,
+                clear_size,
+            )?
+        };
+        if let Some(wait) = wait {
+            wait();
+        }
+        Ok(())
     }
 
     /// Write typed data into this view's region of the parent buffer.
@@ -733,8 +751,14 @@ impl BufferView {
                 self.size
             );
         }
-        let mut backend = self.backend.lock().unwrap();
-        backend.write_buffer(self.parent_handle, self.offset, bytes)
+        let wait = {
+            let mut backend = self.backend.lock().unwrap();
+            backend.write_buffer_start(self.parent_handle, self.offset, bytes)?
+        };
+        if let Some(wait) = wait {
+            wait();
+        }
+        Ok(())
     }
 }
 

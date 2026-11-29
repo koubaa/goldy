@@ -101,7 +101,7 @@ impl ComputePipeline {
                     .backend
                     .lock()
                     .unwrap()
-                    .unlocked_compute_prepare(compute_shader.handle);
+                    .unlocked_compute_prepare(compute_shader.handle, label);
                 job.map(|job| job()).transpose()?
             }
         };

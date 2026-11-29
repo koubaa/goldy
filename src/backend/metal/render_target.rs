@@ -81,14 +81,12 @@ pub(super) fn render_to(
     let (staging_data, lowered_commands, has_bindings) =
         super::frame_table::prepare_render_commands(state.validation, &state.buffers, &state.pipelines, commands)?;
 
-    let completed = super::context::device_retired(state, device_handle);
     let prologue_row = if has_bindings {
         Some(super::frame_table::run_prologue_for_device(
             state,
             device_handle,
             logical_device,
             &staging_data,
-            completed,
         )?)
     } else {
         None
