@@ -1961,10 +1961,10 @@ fn submit_resolved_ir_partitions_replay(
                             &resolver,
                         )
                     };
-                    let hit = if replay.partition_slot_keys[part_idx]
+                    let already_retained = replay.partition_slot_keys[part_idx]
                         .as_ref()
-                        .is_some_and(|s| s.contains(&slot_key))
-                    {
+                        .is_some_and(|s| s.contains(&slot_key));
+                    let hit = if already_retained {
                         let _tz = crate::tracy_zone!("goldy.resubmit.upload_compute_fused");
                         backend_try_resubmit_retained(session, ctx, slot_key, merged.as_ref())?
                     } else {
@@ -1981,7 +1981,18 @@ fn submit_resolved_ir_partitions_replay(
                             analysis::emit_graph_commands_for_waves(ir, merged_waves, Some(&resolver))?
                         };
                         let _tz = crate::tracy_zone!("goldy.submit_partition.upload_compute_record");
-                        ensure_partition_retired_before_rerecord(session, context, replay.partition_last_tv[part_idx])?;
+                        // Recording an unseen slot_key for an unchanged partition allocates
+                        // distinct retained storage and leaves prior slot variants untouched.
+                        let replaces_existing = already_retained
+                            || replay.partition_keys[part_idx].is_some_and(|k| k != merged_fp)
+                            || replay.partition_keys[part_idx + 1].is_some_and(|k| k != merged_fp);
+                        if replaces_existing {
+                            ensure_partition_retired_before_rerecord(
+                                session,
+                                context,
+                                replay.partition_last_tv[part_idx],
+                            )?;
+                        }
                         let tv = backend_submit_graph_and_retain(session, ctx, &graph_cmds, slot_key, merged.as_ref())?;
                         replay.partition_slot_keys[part_idx]
                             .get_or_insert_with(std::collections::HashSet::new)
@@ -2251,7 +2262,13 @@ fn submit_resolved_ir_partitions_replay(
                     )
                 };
                 let _tz = crate::tracy_zone!("goldy.submit_partition.slot_record");
-                ensure_partition_retired_before_rerecord(session, context, replay.partition_last_tv[part_idx])?;
+                // Recording an unseen slot_key for an unchanged partition allocates
+                // distinct retained storage and leaves prior slot variants untouched.
+                let replaces_existing =
+                    already_retained || replay.partition_keys[part_idx].is_some_and(|k| k != part_fp);
+                if replaces_existing {
+                    ensure_partition_retired_before_rerecord(session, context, replay.partition_last_tv[part_idx])?;
+                }
                 last_tv = backend_submit_graph_and_retain(session, ctx, &graph_cmds, slot_key, merged.as_ref())?;
                 replay.partition_slot_keys[part_idx]
                     .get_or_insert_with(std::collections::HashSet::new)
@@ -3693,6 +3710,124 @@ mod slice_retention_tests {
             res2.resubmit_hits, 1,
             "steady-state merged upload+compute must hit retained replay"
         );
+    }
+
+    /// Helper: verify slot-keyed retention skips `wait_until` when recording a brand-new
+    /// deposit `slot_key` while the prior submission is still in flight, yet still waits
+    /// when replacing an already-known `slot_key` (e.g. after backend eviction) or when
+    /// the partition's IR fingerprint changes.
+    fn assert_slot_key_retirement_gating(fuse_upload: bool) {
+        let mut backend = MockBackend::new();
+        backend.fuse_upload_with_compute_partitions = fuse_upload;
+        backend.hold_gpu_progress = true;
+        let device = Arc::new(Runtime::from_backend(Box::new(backend)).unwrap());
+        let ctx = device.create_context().unwrap();
+        let shader = mock_shader(&device);
+        let p1 = mock_pipeline(&device, &shader);
+        let p2 = mock_pipeline(&device, &shader);
+        let buf1 = mock_buf(&device);
+        let buf2 = mock_buf(&device);
+        let ir1 = upload_then_compute_ir(buf1.handle, p1.handle);
+        let ir2 = upload_then_compute_ir(buf2.handle, p2.handle);
+
+        let mut state = IrSubmitState::new();
+        let pool = Arc::new(crate::deposit_pool::DepositExchangePool::new());
+        let mut present_slots = Vec::new();
+        let _cb = crate::test_support::CbReuseOverride::force_enabled();
+
+        let mut submit_once = |state: &mut IrSubmitState,
+                               ir: &GraphIR,
+                               handle: BufferHandle,
+                               ir_clean: bool|
+         -> (u64, PartitionSubmitResult) {
+            let claim = crate::exchange::DepositClaim::new(handle, 64, Arc::clone(&pool));
+            let mut uploads = std::collections::HashMap::new();
+            uploads.insert(0, claim.resolved());
+            let mut deposit_claims = std::collections::HashMap::new();
+            deposit_claims.insert(0, Some(claim));
+            let mut partial = PartitionSubmitResult::default();
+            let mut partial_tv = 0u64;
+            let (tv, res) = state
+                .submit_pipelined_and_retain_with_presents(
+                    &ctx,
+                    ir,
+                    &mut present_slots,
+                    None,
+                    &uploads,
+                    &mut deposit_claims,
+                    &ResourceKeyMap::default(),
+                    &[],
+                    ir_clean,
+                    &mut partial,
+                    &mut partial_tv,
+                    &[],
+                )
+                .unwrap();
+            (tv, res)
+        };
+
+        // Submit 1: backing #1 records slot_key #0; GPU has not retired it (progress == 0).
+        let h1 = pool.take_or_alloc(&ctx, 64, 1).unwrap();
+        let (tv1, res1) = submit_once(&mut state, &ir1, h1, false);
+        assert!(tv1 > 0);
+        assert_eq!(ctx.gpu_progress(), 0, "mock GPU must remain in flight");
+        assert!(res1.records >= 1);
+        device.with_mock(|m| assert_eq!(m.wait_until_count, 0));
+
+        // Submit 2: backing #2 is allocated because h1 is in flight -> brand-new slot_key #1.
+        // Partition fingerprint is unchanged, so recording slot_key #1 must NOT stall.
+        let h2 = pool.take_or_alloc(&ctx, 64, 1).unwrap();
+        assert_ne!(h1, h2, "in-flight backing #1 must yield a distinct backing #2");
+        let (tv2, res2) = submit_once(&mut state, &ir1, h2, true);
+        assert!(tv2 > tv1);
+        assert!(res2.records >= 1);
+        assert_eq!(
+            ctx.gpu_progress(),
+            0,
+            "recording an unseen slot_key must not drain in-flight work (fuse_upload={fuse_upload})"
+        );
+        device.with_mock(|m| {
+            assert_eq!(
+                m.wait_until_count, 0,
+                "unseen slot_key must not call wait_until (fuse_upload={fuse_upload})"
+            );
+        });
+
+        // Submit 3: simulate backend eviction of slot_key #0 while CbReplayState still
+        // tracks it (`already_retained == true`, backend miss). Replacing an existing
+        // slot variant MUST wait for retirement first.
+        device.with_mock(|m| m.retained_graphs.clear());
+        let (tv3, _) = submit_once(&mut state, &ir1, h1, true);
+        assert!(tv3 > tv2);
+        device.with_mock(|m| {
+            assert_eq!(
+                m.wait_until_count, 1,
+                "re-recording an already-known slot_key must wait for retirement (fuse_upload={fuse_upload})"
+            );
+        });
+
+        // Submit 4: change the partition fingerprint (ir2 uses pipeline p2) with a fresh
+        // backing while tv3 is still in flight (progress == tv2 < tv3). Replacing the
+        // partition key MUST wait for retirement.
+        let h3 = pool.take_or_alloc(&ctx, 64, 1).unwrap();
+        assert!(ctx.gpu_progress() < tv3);
+        let (_tv4, _) = submit_once(&mut state, &ir2, h3, false);
+        device.with_mock(|m| {
+            assert_eq!(
+                m.wait_until_count, 2,
+                "changing partition fingerprint must wait for retirement (fuse_upload={fuse_upload})"
+            );
+        });
+    }
+
+    #[test]
+    fn slot_key_rerecord_skips_wait_for_unseen_deposit_variant_unfused() {
+        assert_slot_key_retirement_gating(false);
+    }
+
+    #[test]
+    fn slot_key_rerecord_skips_wait_for_unseen_deposit_variant_fused() {
+        assert_slot_key_retirement_gating(true);
     }
 
     // ------------------------------------------------------------------

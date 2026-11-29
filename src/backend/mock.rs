@@ -92,6 +92,9 @@ pub(crate) struct MockBackend {
     /// When true, fresh/replay planners fuse upload partitions with the following compute
     /// partition (Metal Scheme path tests).
     pub fuse_upload_with_compute_partitions: bool,
+    /// When true, mock submissions leave `completed` unchanged until an explicit wait,
+    /// simulating an async GPU with in-flight work (`gpu_progress() < tv`).
+    pub hold_gpu_progress: bool,
     /// Reported as [`crate::RuntimeCapabilities::subgroup_width`].
     pub subgroup_width: Option<u32>,
     /// Reported as [`crate::RuntimeCapabilities::fp_contraction`].
@@ -114,14 +117,17 @@ struct MockDevice {
 struct MockPendingSubmit {
     tv: u64,
     context_state: std::sync::Arc<std::sync::Mutex<MockContextState>>,
+    hold_gpu_progress: bool,
 }
 
 impl crate::backend::submission_worker::PendingSubmit for MockPendingSubmit {
     fn execute(self: Box<Self>) -> Result<()> {
         let _tz = crate::tracy_zone!("goldy.submit_worker.mock");
         let mut state = self.context_state.lock().unwrap();
-        state.completed = self.tv;
-        state.signal_queue.push_boundary_crossed(self.tv);
+        if !self.hold_gpu_progress {
+            state.completed = self.tv;
+            state.signal_queue.push_boundary_crossed(self.tv);
+        }
         Ok(())
     }
 }
@@ -300,6 +306,7 @@ impl MockBackend {
             #[cfg(feature = "graphics")]
             default_surface_format: TextureFormat::Bgra8UnormSrgb,
             fuse_upload_with_compute_partitions: false,
+            hold_gpu_progress: false,
             subgroup_width: None,
             fp_contraction: crate::FpContraction::Never,
             specialized_shader_creates: 0,
@@ -365,7 +372,11 @@ impl MockBackend {
                 .get(&ctx)
                 .ok_or_else(|| anyhow::anyhow!("Invalid context handle"))?,
         );
-        Ok(MockPendingSubmit { tv, context_state })
+        Ok(MockPendingSubmit {
+            tv,
+            context_state,
+            hold_gpu_progress: backend.hold_gpu_progress,
+        })
     }
 
     /// Present-at-submit path: enqueue on the FIFO worker so ordering matches real backends.
