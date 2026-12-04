@@ -1463,6 +1463,7 @@ fn block_scaled_matvec_distinguishes_nibble_order() {
 #[test]
 fn cyclic_dot_and_neighboring_algebra_fuse_exactly() {
     let _gpu = gpu_lock();
+    let _fusion = goldy::test_support::FusionOverride::force_enabled();
     let device = runtime();
     let ctx = submission::submission_context(&device);
     let kernels = TensorKernels::new(&device).unwrap();
@@ -1559,6 +1560,7 @@ fn cyclic_dot_and_neighboring_algebra_fuse_exactly() {
 #[test]
 fn cyclic_history_with_row_axes_fuses_exactly() {
     let _gpu = gpu_lock();
+    let _fusion = goldy::test_support::FusionOverride::force_enabled();
     let device = runtime();
     let ctx = submission::submission_context(&device);
     let kernels = TensorKernels::new(&device).unwrap();
@@ -1686,6 +1688,7 @@ fn cyclic_history_with_row_axes_fuses_exactly() {
 #[test]
 fn bounded_store_fuses_and_stores_nothing_past_the_history() {
     let _gpu = gpu_lock();
+    let _fusion = goldy::test_support::FusionOverride::force_enabled();
     let device = runtime();
     let ctx = submission::submission_context(&device);
     let kernels = TensorKernels::new(&device).unwrap();
@@ -1836,6 +1839,7 @@ fn cyclic_entry_points_validate_before_recording() {
 #[test]
 fn temporary_tensor_elides_in_fusion_and_packs_across_groups() {
     let _gpu = gpu_lock();
+    let _fusion = goldy::test_support::FusionOverride::force_enabled();
     let device = runtime();
     let ctx = submission::submission_context(&device);
     let kernels = TensorKernels::new(&device).unwrap();
@@ -1933,6 +1937,7 @@ fn temporary_tensor_elides_in_fusion_and_packs_across_groups() {
 #[test]
 fn temporary_tensor_narrow_slice_works_with_tensor_ops_and_matmul() {
     let _gpu = gpu_lock();
+    let _fusion = goldy::test_support::FusionOverride::force_enabled();
     let device = runtime();
     let ctx = submission::submission_context(&device);
     let kernels = TensorKernels::new(&device).unwrap();

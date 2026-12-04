@@ -960,7 +960,8 @@ pub struct Scheme {
     specialization: crate::specialization::SchemePredictor,
     /// Automatic fusion planner and its promoted execution plan (see `fusion_plan.rs`).
     fusion: crate::fusion_plan::FusionPlanner,
-    /// [`Self::set_automatic_fusion`]; `None` follows `GOLDY_FUSION`.
+    /// [`Self::set_automatic_fusion`]; `None` follows `GOLDY_FUSION`, which a
+    /// CPU-emulated device does not treat as on.
     automatic_fusion: Option<bool>,
     /// Cached topology-only analysis for the submit hot path.
     submit_static: Option<IrSubmitStatic>,
@@ -1155,8 +1156,9 @@ impl Scheme {
 
     /// Record `f` onto a temporary child on this context and [`Self::include`] it.
     ///
-    /// The child reports this scheme's [`Self::automatic_fusion`], so a recorder that
-    /// picks a composable form when the scheme fuses sees the scheme it records for.
+    /// The child reports this scheme's [`Self::automatic_fusion`], including the
+    /// CPU-emulated default, so a recorder that picks a composable form when the
+    /// scheme fuses sees the scheme it records for.
     pub fn group(
         &mut self,
         label: impl Into<crate::SchemeLabel>,
@@ -2641,20 +2643,26 @@ impl Scheme {
         self.specialization.has_pending() || fusion
     }
 
-    /// Turn automatic fusion on or off for this scheme, whatever `GOLDY_FUSION` says.
+    /// Turn automatic fusion on or off for this scheme.
     ///
     /// When on, the scheme fuses each run of adjacent generated-kernel dispatches that
     /// [`crate::kernel::FusedKernel`] admission accepts, once its structure has survived a
     /// submit. Turning it off returns to the recorded dispatches on the next submit.
+    ///
+    /// On a CPU-emulated device ([`crate::RuntimeCapabilities::cpu_emulated`]) `true`
+    /// does not fuse: those devices run the recorded dispatches unless `GOLDY_FUSION=1`.
+    /// `false` always wins, including over `GOLDY_FUSION=1`.
     pub fn set_automatic_fusion(&mut self, enabled: bool) {
         self.automatic_fusion = Some(enabled);
     }
 
-    /// Whether this scheme fuses automatically: [`Self::set_automatic_fusion`] if it was
-    /// called, else `GOLDY_FUSION` (off by default).
+    /// Whether this scheme fuses automatically.
+    ///
+    /// [`Self::set_automatic_fusion`] when it was called, except a CPU-emulated device
+    /// stays unfused until `GOLDY_FUSION=1`. Otherwise `GOLDY_FUSION=1` (off when unset
+    /// or `0`). See `docs/src/programming-model/rust-kernels.md`.
     pub fn automatic_fusion(&self) -> bool {
-        self.automatic_fusion
-            .unwrap_or_else(crate::validation_env::fusion_enabled)
+        crate::fusion_plan::automatic_fusion_enabled(self.automatic_fusion, self.ctx.runtime().cpu_emulated())
     }
 
     /// The rounding automatic fusion may add to matrix products and other contractions.
@@ -10095,10 +10103,13 @@ void tint(Scattered<uint> buf, ThreadId id, uint a, uint b) { buf[0] = a + b; }
 #[cfg(test)]
 mod fusion_plan_tests {
     use super::*;
+    use crate::backend::mock::MockBackend;
     use crate::fusion_plan::FusionRegionStatus;
     use crate::runtime::Runtime;
     use crate::specialization::SpecializationPolicy;
-    use crate::test_support::{mock_runtime, CbReuseOverride, FusionCompileFault, SpecializationOverride};
+    use crate::test_support::{
+        mock_runtime, CbReuseOverride, FusionCompileFault, FusionOverride, SpecializationOverride,
+    };
     use goldy_shader_ir::FusionRejection;
 
     #[goldy::compute(workgroup_size = [64, 1, 1])]
@@ -10193,6 +10204,14 @@ mod fusion_plan_tests {
     /// reads what the planner decides on each submit.
     fn runtime() -> Arc<Runtime> {
         let device = mock_runtime();
+        device.compile_inline();
+        device
+    }
+
+    fn cpu_runtime() -> Arc<Runtime> {
+        let mut backend = MockBackend::new();
+        backend.cpu_emulated = true;
+        let device = Arc::new(Runtime::from_backend(Box::new(backend)).expect("mock device"));
         device.compile_inline();
         device
     }
@@ -10544,6 +10563,28 @@ mod fusion_plan_tests {
         assert_eq!(statuses(&scheme), vec![FusionRegionStatus::Promoted]);
         assert_eq!(scheme.executed_node_count(), 1);
         assert_eq!(scheme.replay_stats().fusion_promotions, 1);
+    }
+
+    #[test]
+    fn a_cpu_emulated_device_stays_unfused_until_opted_in() {
+        let _pins = pins(false);
+        let device = cpu_runtime();
+        assert!(device.capabilities().cpu_emulated);
+        let k = kernels(&device);
+        let p = parcels(&device, 3);
+        let ctx = device.create_context().unwrap();
+        let mut scheme = fusing(&ctx);
+        assert!(!scheme.automatic_fusion());
+        record_chain(&mut scheme, &k, &p);
+        frames(&mut scheme, 4);
+        assert_eq!(scheme.executed_node_count(), 2);
+        assert!(scheme.fusion_report().regions.is_empty());
+
+        let _opt_in = FusionOverride::force_enabled();
+        assert!(scheme.automatic_fusion());
+        frames(&mut scheme, 4);
+        assert_eq!(scheme.executed_node_count(), 1);
+        assert_eq!(statuses(&scheme), vec![FusionRegionStatus::Promoted]);
     }
 
     #[test]

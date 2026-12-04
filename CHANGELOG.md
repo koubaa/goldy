@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Automatic fusion stays off on CPU-emulated devices** — `RuntimeCapabilities::cpu_emulated`
+  reports that the device runs shaders on the CPU. Vulkan sets it from
+  `VkPhysicalDeviceProperties::deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU`; other
+  backends use the same kind of device-type report. A scheme that calls
+  `set_automatic_fusion(true)` does not fuse there. `GOLDY_FUSION=1` still forces
+  fusion on, including on those devices, and `GOLDY_FUSION=0` (or leaving the
+  variable unset) still leaves it off. On every other device the choice is
+  unchanged: off until `set_automatic_fusion(true)` or `GOLDY_FUSION=1`.
+
 ### Added
 
 - **Buffers past one storage binding** — `RuntimeCapabilities::storage_binding_range`

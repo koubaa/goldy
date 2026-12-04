@@ -297,7 +297,11 @@ compile the same program, so they share specialized variants.
 A retained scheme can fuse recorded dispatches without `FusedKernel`. This is
 off by default. `scheme.set_automatic_fusion(true)` turns it on for one scheme,
 and `GOLDY_FUSION=1` turns it on for every scheme that never calls
-`set_automatic_fusion`. The scheme fuses each run of adjacent generated-kernel dispatches in one
+`set_automatic_fusion`. A CPU-emulated device
+(`RuntimeCapabilities::cpu_emulated`, Vulkan `VK_PHYSICAL_DEVICE_TYPE_CPU`)
+stays unfused even after `set_automatic_fusion(true)`; `GOLDY_FUSION=1` still
+forces fusion on there, and `GOLDY_FUSION=0` keeps it off. `set_automatic_fusion(false)`
+wins over the environment on every device. The scheme fuses each run of adjacent generated-kernel dispatches in one
 group that the rules above admit. Planning starts after the structure has
 survived one submit, and the fused pipelines compile on worker threads. The
 recorded dispatches keep running until the compiles finish, and the scheme then

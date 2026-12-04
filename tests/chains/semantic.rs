@@ -575,6 +575,8 @@ fn twin_case(
     let _pins = (
         goldy::test_support::SpecializationOverride::force_disabled(),
         goldy::test_support::CbReuseOverride::force_enabled(),
+        // CPU-emulated devices stay unfused unless a test opts in.
+        goldy::test_support::FusionOverride::force_enabled(),
     );
     let (shapes, steps) = resolve(spec);
     let init = init(spec, &shapes);

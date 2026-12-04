@@ -298,6 +298,10 @@ impl Adapter {
         self.inner.caps.clone()
     }
 
+    pub(crate) fn cpu_emulated(&self) -> bool {
+        self.inner.caps.cpu_emulated
+    }
+
     /// Create a logical [`Runtime`] on this adapter.
     pub fn request_runtime(&self, desc: &RuntimeDescriptor) -> Result<Runtime> {
         let compute_partition_split =
@@ -564,6 +568,14 @@ pub struct RuntimeCapabilities {
     /// dispatches. Unknown devices report [`crate::FpContraction::Anywhere`].
     pub fp_contraction: crate::FpContraction,
 
+    /// The device runs shaders on the CPU (a software implementation).
+    ///
+    /// Vulkan sets this from `VkPhysicalDeviceProperties::deviceType ==
+    /// VK_PHYSICAL_DEVICE_TYPE_CPU`. Other backends set it from the same kind of
+    /// device-type report, not from the device's name. Automatic fusion stays off
+    /// when this is set, unless `GOLDY_FUSION=1`.
+    pub cpu_emulated: bool,
+
     /// Bytes one storage-buffer binding may address (Vulkan `maxStorageBufferRange`).
     /// `u64::MAX` where bindings are unbounded.
     ///
@@ -600,6 +612,7 @@ impl Default for RuntimeCapabilities {
             subgroup_width: None,
             matrix_multiply: false,
             fp_contraction: crate::FpContraction::Anywhere,
+            cpu_emulated: false,
             storage_binding_range: u64::MAX,
         }
     }
@@ -1052,6 +1065,11 @@ impl Runtime {
     /// Get the device type (discrete GPU, integrated GPU, CPU/software, etc.).
     pub fn device_type(&self) -> DeviceType {
         self.inner.adapter.device_type()
+    }
+
+    /// [`RuntimeCapabilities::cpu_emulated`], without cloning the capability snapshot.
+    pub(crate) fn cpu_emulated(&self) -> bool {
+        self.adapter().cpu_emulated()
     }
 
     /// Resources one fused kernel may bind: the dispatch cap, or fewer when the
