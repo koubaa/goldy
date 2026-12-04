@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A fused sequential reduction that every element shares is computed once per workgroup**
+  when fusion may reassociate. The threads split its extent, combine the partials in
+  shared memory, and broadcast the result, instead of each thread repeating the whole
+  reduction. Exact fusion still reduces it sequentially on each thread, so a fused
+  kernel keeps the recorded association. Successive shared reductions in one kernel
+  fence that scratch between the broadcast and the next partial, and the barriers a
+  lowered kernel reaches are what the fusion cost model prices. On lavapipe the
+  norm-plus-product kernel is still about 1.5× the unfused dispatches; that remains
+  a follow-up.
+
 ### Added
 
 - **Buffers past one storage binding** — `RuntimeCapabilities::storage_binding_range`

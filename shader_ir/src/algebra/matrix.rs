@@ -302,7 +302,7 @@ fn emit(
         macs += u64::from(m) * u64::from(n) * u64::from(tile.extent);
     }
     let computed: Vec<&Term> = tiles.iter().map(|t| &t.term).collect();
-    let epilogue = prepared.estimate(0, None, &[], &computed);
+    let epilogue = prepared.estimate(0, None, &[], &computed, false, 0);
     let estimate = Estimate {
         bytes: prepared.footprint(),
         serial: serial + turns * epilogue.serial,
