@@ -132,13 +132,9 @@ pub(super) fn adapter_capabilities(
     caps.subgroup_width = dev.subgroup_width;
     // Hardware drivers fuse a multiply into an add unless SPIR-V marks the result
     // `NoContraction`; a software rasterizer rounds each operation as written.
-    // `deviceType`, not the device name: a CPU device is emulated.
-    let cpu_emulated = dev.properties.device_type == vk::PhysicalDeviceType::CPU;
-    caps.cpu_emulated = cpu_emulated;
-    caps.fp_contraction = if cpu_emulated {
-        crate::FpContraction::Never
-    } else {
-        crate::FpContraction::Unmarked
+    caps.fp_contraction = match dev.properties.device_type {
+        vk::PhysicalDeviceType::CPU => crate::FpContraction::Never,
+        _ => crate::FpContraction::Unmarked,
     };
     caps.storage_binding_range = u64::from(dev.properties.limits.max_storage_buffer_range);
     caps

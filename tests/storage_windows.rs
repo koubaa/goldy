@@ -238,7 +238,6 @@ fn regions(scheme: &Scheme) -> Vec<usize> {
 #[test]
 fn chains_fuse_in_the_first_window_only() {
     let _gpu = gpu_lock();
-    let _fusion = goldy::test_support::FusionOverride::force_enabled();
     let device = runtime(Some(RANGE));
     let windowed = device.storage_binding_range() == RANGE;
     let ctx = submission::submission_context(&device);
@@ -273,7 +272,6 @@ fn chains_fuse_in_the_first_window_only() {
 #[test]
 fn a_product_past_the_first_window_runs_unfused() {
     let _gpu = gpu_lock();
-    let _fusion = goldy::test_support::FusionOverride::force_enabled();
     let device = runtime(Some(RANGE));
     let windowed = device.storage_binding_range() == RANGE;
     let ctx = submission::submission_context(&device);

@@ -672,8 +672,6 @@ fn automatic_case(
     let _pins = (
         goldy::test_support::SpecializationOverride::force_disabled(),
         goldy::test_support::CbReuseOverride::force_enabled(),
-        // CPU-emulated devices stay unfused unless a test opts in.
-        goldy::test_support::FusionOverride::force_enabled(),
     );
     let init = pool_data(spec.seed);
     let ctx = device.create_context().map_err(fail)?;
@@ -718,7 +716,6 @@ fn automatic_case(
 type Plan = (Vec<Vec<String>>, Vec<(Vec<String>, FusionRejection)>);
 
 fn plan(device: &Runtime, k: &Kernels, spec: &ChainSpec, policy: ArithmeticPolicy) -> Result<Plan, TestCaseError> {
-    let _fusion = goldy::test_support::FusionOverride::force_enabled();
     let pool = pool(device, &pool_data(spec.seed))?;
     let ctx = device.create_context().map_err(fail)?;
     let mut scheme = Scheme::new(&ctx);

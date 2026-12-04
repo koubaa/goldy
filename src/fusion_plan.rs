@@ -1,8 +1,7 @@
 //! Automatic fusion of retained scheme dispatches.
 //!
 //! A scheme's `GraphIR` is what the caller recorded. When automatic fusion is on
-//! ([`crate::Scheme::set_automatic_fusion`], else `GOLDY_FUSION`, and off on a
-//! CPU-emulated device unless `GOLDY_FUSION=1`; see
+//! ([`crate::Scheme::set_automatic_fusion`], else `GOLDY_FUSION`; see
 //! `docs/src/programming-model/rust-kernels.md`), the scheme
 //! derives an execution plan from it: every maximal run of adjacent generated-kernel
 //! dispatches that the explicit [`crate::kernel::FusedKernel`] admission accepts runs
@@ -56,40 +55,6 @@ use goldy_shader_ir::{FusedDefinition, FusionRejection, KernelDef, KernelId};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
-
-/// Whether automatic fusion runs for a scheme that chose `chosen` (`None` when it
-/// never called [`crate::Scheme::set_automatic_fusion`]).
-///
-/// `env_on` is `GOLDY_FUSION=1` (`true` / `yes` / `on`). `opt_in` is a test thread
-/// that asked to exercise fusion on a CPU-emulated device; it follows the rule of
-/// a device that is not CPU-emulated.
-///
-/// `set_automatic_fusion(false)` always wins. `GOLDY_FUSION=1` turns fusion on
-/// everywhere else, including a CPU-emulated device. On any other device, an
-/// explicit `set_automatic_fusion(true)` wins over an unset or off environment.
-/// A CPU-emulated device ([`crate::RuntimeCapabilities::cpu_emulated`]) stays
-/// unfused unless the environment forces fusion on or the thread opted in.
-pub(crate) fn select_automatic_fusion(chosen: Option<bool>, cpu_emulated: bool, env_on: bool, opt_in: bool) -> bool {
-    if opt_in {
-        return chosen.unwrap_or(env_on);
-    }
-    if chosen == Some(false) {
-        return false;
-    }
-    if env_on {
-        return true;
-    }
-    chosen == Some(true) && !cpu_emulated
-}
-
-pub(crate) fn automatic_fusion_enabled(chosen: Option<bool>, cpu_emulated: bool) -> bool {
-    select_automatic_fusion(
-        chosen,
-        cpu_emulated,
-        crate::validation_env::fusion_enabled(),
-        crate::validation_env::fusion_cpu_opt_in(),
-    )
-}
 
 /// Whether records of `def` carry a kernel site: a retained definition, no tensor formals.
 pub(crate) fn fusable_kernel(def: &KernelDef) -> bool {
@@ -1599,37 +1564,4 @@ fn assemble(ir: &GraphIR, mut fused: Vec<Built>, temporaries: &[TemporaryUse]) -
         .collect();
     plan.ir.extra_group_edges = ir.extra_group_edges.clone();
     plan
-}
-
-#[cfg(test)]
-mod policy_tests {
-    use super::select_automatic_fusion;
-
-    #[test]
-    fn automatic_fusion_follows_the_device_and_the_environment() {
-        // chosen, cpu-emulated, GOLDY_FUSION=1, test opt-in, expected.
-        let cases = [
-            (None, false, false, false, false),
-            (None, true, false, false, false),
-            (None, false, true, false, true),
-            (None, true, true, false, true),
-            (Some(true), false, false, false, true),
-            (Some(true), false, true, false, true),
-            (Some(true), true, false, false, false),
-            (Some(true), true, true, false, true),
-            (Some(true), true, false, true, true),
-            (Some(false), false, true, false, false),
-            (Some(false), true, true, true, false),
-            (None, false, false, true, false),
-            (None, true, false, true, false),
-            (Some(true), false, false, true, true),
-        ];
-        for (chosen, cpu, env_on, opt_in, expect) in cases {
-            assert_eq!(
-                select_automatic_fusion(chosen, cpu, env_on, opt_in),
-                expect,
-                "chosen={chosen:?} cpu={cpu} env_on={env_on} opt_in={opt_in}"
-            );
-        }
-    }
 }

@@ -646,30 +646,6 @@ pub mod test_support {
         }
     }
 
-    /// Opt this thread into automatic fusion on a CPU-emulated device.
-    ///
-    /// `Scheme::set_automatic_fusion(true)` stays off there unless `GOLDY_FUSION=1`
-    /// or this guard is held. Fusion tests hold it so a software device still runs
-    /// the fused kernels. Cleared on drop. It does not turn fusion on for a scheme
-    /// that never asked for it, and `set_automatic_fusion(false)` still wins.
-    pub struct FusionOverride {
-        _private: (),
-    }
-
-    impl FusionOverride {
-        /// Exercise fusion on this thread the way a device that is not CPU-emulated does.
-        pub fn force_enabled() -> Self {
-            crate::validation_env::set_fusion_cpu_opt_in(true);
-            Self { _private: () }
-        }
-    }
-
-    impl Drop for FusionOverride {
-        fn drop(&mut self) {
-            crate::validation_env::set_fusion_cpu_opt_in(false);
-        }
-    }
-
     /// Make every fused compile a scheme starts on this thread fail until dropped.
     pub struct FusionCompileFault {
         _private: (),

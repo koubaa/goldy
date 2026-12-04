@@ -75,9 +75,6 @@ type Recorded = Result<(Vec<Tensor>, Vec<NodeId>), GoldyError>;
 /// The same recording in a fusing scheme and an unfused one.
 struct Twin {
     _specialization: Option<goldy::test_support::SpecializationOverride>,
-    /// CPU-emulated devices fuse only when a test opts in. Held for the twin's life
-    /// so the fusing run still promotes.
-    _fusion: goldy::test_support::FusionOverride,
     /// Fusing first: each scheme, its tensors and the nodes `record` returned.
     runs: Vec<(Scheme, Vec<Tensor>, Vec<NodeId>)>,
     /// Whether each run specializes its kernels.
@@ -108,9 +105,6 @@ impl Twin {
     ) -> Self {
         let ctx = submission::submission_context(device);
         let kernels = TensorKernels::new(device).expect("tensor kernels");
-        // Installed before recording: a recorder reads `automatic_fusion` while it
-        // records, and a CPU-emulated device reports that as off without this opt-in.
-        let fusion = goldy::test_support::FusionOverride::force_enabled();
         let runs = modes
             .iter()
             .map(|&(fusing, _)| {
@@ -124,7 +118,6 @@ impl Twin {
             .collect();
         let mut twin = Self {
             _specialization: None,
-            _fusion: fusion,
             runs,
             specializes: modes.iter().map(|&(_, s)| s).collect(),
         };
@@ -905,7 +898,6 @@ fn matrix_product_on_matrix_units_when_rounding_is_admitted() {
         return;
     }
     let _specialization = goldy::test_support::SpecializationOverride::force_disabled();
-    let _fusion = goldy::test_support::FusionOverride::force_enabled();
     let ctx = submission::submission_context(&device);
     let kernels = TensorKernels::new(&device).expect("tensor kernels");
     let mut scheme = Scheme::new(&ctx);
@@ -1003,7 +995,6 @@ fn a_product_the_library_runs_faster_stays_with_it() {
         return;
     }
     let _specialization = goldy::test_support::SpecializationOverride::force_disabled();
-    let _fusion = goldy::test_support::FusionOverride::force_enabled();
     let ctx = submission::submission_context(&device);
     let kernels = TensorKernels::new(&device).expect("tensor kernels");
     let mut scheme = Scheme::new(&ctx);
@@ -1475,7 +1466,6 @@ fn retained_scratch_outlives_the_group_that_described_with_it() {
 #[test]
 fn dropping_description_scratch_is_stale() {
     let _gpu = gpu_lock();
-    let _fusion = goldy::test_support::FusionOverride::force_enabled();
     let device = runtime();
     let ctx = submission::submission_context(&device);
     let kernels = TensorKernels::new(&device).expect("tensor kernels");
@@ -1505,7 +1495,6 @@ fn dropping_description_scratch_is_stale() {
 #[test]
 fn a_dropped_description_releases_its_scratch() {
     let _gpu = gpu_lock();
-    let _fusion = goldy::test_support::FusionOverride::force_enabled();
     let device = runtime();
     let ctx = submission::submission_context(&device);
     let kernels = TensorKernels::new(&device).expect("tensor kernels");
@@ -1540,7 +1529,6 @@ fn a_dropped_description_releases_its_scratch() {
 #[test]
 fn turning_fusion_off_after_promotion_resubmits() {
     let _gpu = gpu_lock();
-    let _fusion = goldy::test_support::FusionOverride::force_enabled();
     let device = runtime();
     let ctx = submission::submission_context(&device);
     let kernels = TensorKernels::new(&device).expect("tensor kernels");
@@ -1583,7 +1571,6 @@ fn turning_fusion_off_after_promotion_resubmits() {
 #[test]
 fn fused_program_cache_is_keyed_by_arithmetic_policy() {
     let _gpu = gpu_lock();
-    let _fusion = goldy::test_support::FusionOverride::force_enabled();
     let device = runtime();
     let ctx = submission::submission_context(&device);
     let kernels = TensorKernels::new(&device).expect("tensor kernels");

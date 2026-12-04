@@ -11,9 +11,9 @@ mod settle;
 mod submission;
 
 use goldy::{
-    compute, AccessKind, ArithmeticPolicy, BackendType, Buffer, BufferKind, DeviceType, FpContraction, FusedKernel,
-    FusionError, FusionRegionStatus, FusionRejection, Instance, Invocation, RequestAdapterOptions, Runtime,
-    RuntimeDescriptor, Scheme,
+    compute, AccessKind, ArithmeticPolicy, BackendType, Buffer, BufferKind, FpContraction, FusedKernel, FusionError,
+    FusionRegionStatus, FusionRejection, Instance, Invocation, RequestAdapterOptions, Runtime, RuntimeDescriptor,
+    Scheme,
 };
 use std::sync::Arc;
 
@@ -381,18 +381,13 @@ fn chain_reference(bias: f32, shifted: bool) -> Vec<Vec<f32>> {
 }
 
 /// Pins for a retained scheme whose record counts the automatic fusion trials assert.
-///
-/// `FusionOverride` opts into fusion on a CPU-emulated device, where
-/// `set_automatic_fusion(true)` otherwise stays off.
 fn auto_fusion_pins() -> (
     goldy::test_support::SpecializationOverride,
     goldy::test_support::CbReuseOverride,
-    goldy::test_support::FusionOverride,
 ) {
     (
         goldy::test_support::SpecializationOverride::force_disabled(),
         goldy::test_support::CbReuseOverride::force_enabled(),
-        goldy::test_support::FusionOverride::force_enabled(),
     )
 }
 
@@ -740,42 +735,6 @@ fn main() {
                 let mut scheme = Scheme::new(&ctx);
                 assert!(fused.record(&mut scheme, "mismatch", &unshared).is_err());
                 assert_eq!(scheme.ir_node_count(), 0);
-                Ok(())
-            }
-        }),
-        libtest_mimic::Trial::test("cpu_emulated_devices_stay_unfused_until_opted_in_gpu", {
-            let device = Arc::clone(&device);
-            move || {
-                let _spec = goldy::test_support::SpecializationOverride::force_disabled();
-                let _cb = goldy::test_support::CbReuseOverride::force_enabled();
-                assert_eq!(
-                    device.capabilities().cpu_emulated,
-                    device.device_type() == DeviceType::Cpu
-                );
-                let k = Chain {
-                    scale: scale::Kernel::prepare(&device)?,
-                    bias: bias::Kernel::prepare(&device)?,
-                };
-                let want = chain_reference(1.0, false);
-                let ctx = device.create_context()?;
-                let p = buffers(&device, &[input_data(), sentinel(), sentinel()])?;
-                let mut scheme = fusing(&ctx);
-                record_chain(&mut scheme, &k, &p)?;
-                let cpu = device.capabilities().cpu_emulated;
-                assert_eq!(scheme.automatic_fusion(), !cpu);
-                check_until_settled(&mut scheme, &p, &want, 3, "default")?;
-                if cpu {
-                    assert_eq!(scheme.executed_node_count(), 2);
-                    assert!(scheme.fusion_report().regions.is_empty());
-                } else {
-                    assert_eq!(scheme.executed_node_count(), 1);
-                }
-
-                let _opt_in = goldy::test_support::FusionOverride::force_enabled();
-                assert!(scheme.automatic_fusion());
-                check_until_settled(&mut scheme, &p, &want, 3, "opt-in")?;
-                assert_eq!(scheme.executed_node_count(), 1, "{:?}", scheme.fusion_report());
-                assert_eq!(scheme.fusion_report().regions[0].status, FusionRegionStatus::Promoted);
                 Ok(())
             }
         }),

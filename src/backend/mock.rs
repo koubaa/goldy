@@ -96,8 +96,6 @@ pub(crate) struct MockBackend {
     pub subgroup_width: Option<u32>,
     /// Reported as [`crate::RuntimeCapabilities::fp_contraction`].
     pub fp_contraction: crate::FpContraction,
-    /// Reported as [`crate::RuntimeCapabilities::cpu_emulated`].
-    pub cpu_emulated: bool,
     /// Runtime-global submission sequence (shared value space across contexts on one queue).
     device_retired_floor: HashMap<DeviceHandle, Arc<std::sync::atomic::AtomicU64>>,
     #[cfg(feature = "graphics")]
@@ -304,7 +302,6 @@ impl MockBackend {
             fuse_upload_with_compute_partitions: false,
             subgroup_width: None,
             fp_contraction: crate::FpContraction::Never,
-            cpu_emulated: false,
             specialized_shader_creates: 0,
             fail_specialized_shader_creates: false,
             device_retired_floor: HashMap::new(),
@@ -677,7 +674,6 @@ impl GpuBackend for MockBackend {
             fuse_upload_with_compute_partitions: self.fuse_upload_with_compute_partitions,
             subgroup_width: self.subgroup_width,
             fp_contraction: self.fp_contraction,
-            cpu_emulated: self.cpu_emulated,
             mesh_shaders: true,
             amplification_shaders: true,
             ray_query: true,

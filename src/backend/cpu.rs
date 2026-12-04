@@ -805,7 +805,6 @@ impl GpuBackend for CpuBackend {
             host_sidecar_on_submit_worker: true,
             // Kernels build as C++ with Clang's default `-ffp-contract=on`.
             fp_contraction: crate::FpContraction::Expression,
-            cpu_emulated: true,
             ..crate::runtime::RuntimeCapabilities::default()
         }
     }

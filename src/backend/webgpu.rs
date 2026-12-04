@@ -4162,16 +4162,7 @@ impl GpuBackend for WebGpuBackend {
     fn adapter_capabilities(&self, adapter_id: u32) -> crate::runtime::RuntimeCapabilities {
         // WGSL cannot mark an operation exact, and wgpu builds Metal libraries with fast
         // math. Only a software Vulkan rasterizer rounds each operation as written.
-        // CPU emulation follows the device type, not the adapter name.
-        let info = self.adapters.get(adapter_id as usize).map(wgpu::Adapter::get_info);
-        let cpu_emulated = matches!(
-            info,
-            Some(wgpu::AdapterInfo {
-                device_type: wgpu::DeviceType::Cpu,
-                ..
-            })
-        );
-        let fp_contraction = match &info {
+        let fp_contraction = match self.adapters.get(adapter_id as usize).map(wgpu::Adapter::get_info) {
             Some(wgpu::AdapterInfo {
                 backend: wgpu::Backend::Vulkan,
                 device_type: wgpu::DeviceType::Cpu,
@@ -4181,7 +4172,6 @@ impl GpuBackend for WebGpuBackend {
         };
         crate::runtime::RuntimeCapabilities {
             fp_contraction,
-            cpu_emulated,
             preferred_surface_format: TextureFormat::Bgra8Unorm,
             preferred_render_target_format: TextureFormat::Rgba8Unorm,
             supported_surface_formats: vec![
