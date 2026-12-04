@@ -890,9 +890,10 @@ impl Prepared {
     /// A term with no free index is the same for every thread. When `share` is set
     /// and `workgroup` is a power of two, each sequential reduction inside it is
     /// computed once per workgroup: threads take strided partials, a tree in shared
-    /// memory combines them, and every thread reads the root. Otherwise each thread
-    /// computes the term itself, guarded by `valid` when the term still depends on
-    /// the element's coordinates.
+    /// memory combines them, and every thread reads the root. A barrier after that
+    /// read lets the next reduction reuse the scratch. Otherwise each thread computes
+    /// the term itself, guarded by `valid` when the term still depends on the
+    /// element's coordinates.
     fn hoist(
         &self,
         k: usize,
@@ -959,29 +960,41 @@ impl Prepared {
         let (mut serial, mut loads, mut per_thread) = (0, 0, 0);
         let mut barriers = 0u64;
         let share = share && workgroup.is_power_of_two();
-        for term in hoisted {
+        // Each shared reduction runs as its own phase before the term that reads it,
+        // inner ones first, and is a register for everything after it. Subtracting its
+        // full cost from the term undercounts a nested reduction and a term whose
+        // serial cost is the longer of two reductions.
+        let shared: Vec<Vec<Term>> = hoisted
+            .iter()
+            .map(|term| {
+                let mut reductions = Vec::new();
+                if share && term.free_indices().is_empty() {
+                    scalar_reductions(term, &mut reductions);
+                }
+                reductions
+            })
+            .collect();
+        let tree = u64::from(workgroup.max(1).ilog2());
+        for (term, reductions) in hoisted.iter().zip(&shared) {
+            for reduction in reductions {
+                let Term::Reduce { extent, body, .. } = reduction else {
+                    continue;
+                };
+                if known.iter().any(|k| k.alpha_eq(reduction)) {
+                    continue;
+                }
+                let steps = u64::from(extent.div_ceil(workgroup));
+                serial += steps * (1 + cost::serial(body, &known, decode)) + tree;
+                per_thread += steps * (1 + cost::ops(body, &known, decode));
+                loads += steps * cost::loads(body, &known);
+                // The partials meet in shared memory, one barrier per tree level, and
+                // one after the root is read so the scratch can be reused.
+                barriers += 2 + tree;
+                known.push(reduction);
+            }
             serial += cost::serial(term, &known, decode);
             loads += cost::loads(term, &known);
             per_thread += cost::ops(term, &known, decode);
-            if share && term.free_indices().is_empty() {
-                let mut reductions = Vec::new();
-                scalar_reductions(term, &mut reductions);
-                for reduction in &reductions {
-                    let Term::Reduce { extent, body, .. } = reduction else {
-                        continue;
-                    };
-                    let full_serial = cost::serial(reduction, &known, decode);
-                    let full_ops = cost::ops(reduction, &known, decode);
-                    let full_loads = cost::loads(reduction, &known);
-                    let steps = u64::from(extent.div_ceil(workgroup));
-                    let tree = u64::from(workgroup.ilog2());
-                    serial = serial - full_serial + steps * (1 + cost::serial(body, &known, decode)) + tree;
-                    per_thread = per_thread - full_ops + steps * (1 + cost::ops(body, &known, decode));
-                    loads = loads - full_loads + steps * cost::loads(body, &known);
-                    // The partials meet in shared memory, then one barrier per tree level.
-                    barriers += 1 + tree;
-                }
-            }
             known.push(term);
         }
         if let Some(lanes) = lanes {
@@ -1448,6 +1461,7 @@ impl Prepared {
             let part = self.estimate(k, lanes.map(|(lanes, ..)| lanes), &hoisted, &[], share.enabled, threads);
             estimate.serial = estimate.serial.max(part.serial);
             estimate.loads = estimate.loads.max(part.loads);
+            estimate.barriers = estimate.barriers.max(part.barriers);
             estimate.work += part.work;
             match single {
                 true => body.extend(work),
@@ -1802,8 +1816,9 @@ impl Emit<'_> {
     ///
     /// Thread `local` folds indices `local, local + workgroup, …`. The partials then
     /// meet in shared memory, lower half on the left, one barrier per tree level.
-    /// Every thread of the workgroup must reach here (the call sits outside `valid`).
-    /// Returns without emitting when `term` has no such reduction.
+    /// Every thread reads the root, then a barrier, before the next reduction reuses
+    /// the scratch. Every thread of the workgroup must reach here (the call sits
+    /// outside `valid`). Returns without emitting when `term` has no such reduction.
     fn share_scalar_reductions(
         &mut self,
         term: &Term,
@@ -1895,6 +1910,8 @@ impl Emit<'_> {
             });
             let name = self.fresh("h");
             out.push(let_float(&name, at(Expr::LitU32(0))));
+            // Every thread reads the root before any thread writes the next partial.
+            out.push(barrier());
             self.mask(&reduction, &name, out);
             self.hoisted.push((reduction, name));
         }
@@ -2745,5 +2762,367 @@ pub(super) fn let_float(name: &str, init: Expr) -> Stmt {
         mutable: true,
         ty: Some("float".into()),
         init,
+    }
+}
+
+#[cfg(test)]
+mod shared_reduction_tests {
+    use super::*;
+    use crate::algebra::region::Storage;
+    use crate::algebra::{Affine, CmpOp, ParcelId, ReduceOp, Region, Term};
+
+    fn src(lowered: &Lowered) -> String {
+        crate::emit_canonical_compute_source(&lowered.kernel)
+            .source
+            .canonical_slang
+    }
+
+    fn relaxed(region: &Region) -> Lowered {
+        lower_on_with_rounding(region, &[], &Target::default(), false).unwrap()
+    }
+
+    fn exact(region: &Region) -> Lowered {
+        lower_on_with_rounding(region, &[], &Target::default(), true).unwrap()
+    }
+
+    /// `1 / sqrt(mean(v²) + eps)`, a scalar sequential reduction of `v`.
+    fn rms(j: crate::algebra::IndexVar, n: u32, v: crate::algebra::ValueId) -> Term {
+        (Term::sum(j, n, Term::read(v, [j]) * Term::read(v, [j])) / Term::lit(n as f32) + Term::lit(1e-5))
+            .sqrt()
+            .recip()
+    }
+
+    fn norm_product(m: u32, n: u32) -> Region {
+        let mut region = Region::new();
+        let i = region.index("i");
+        let k = region.index("k");
+        let j = region.index("j");
+        let w = region.input("W", &[m, n], Storage::packed(ParcelId(0), &[m, n]));
+        let x = region.input("x", &[n], Storage::packed(ParcelId(1), &[n]));
+        let scale = rms(j, n, x);
+        region.output(
+            "y",
+            &[m],
+            &[i],
+            Term::sum(k, n, Term::read(w, [i, k]) * (Term::read(x, [k]) * scale)),
+            Storage::packed(ParcelId(2), &[m]),
+        );
+        region
+    }
+
+    /// The scratch is not written again until a barrier has followed every read of its root.
+    fn root_reads_are_fenced(slang: &str) -> bool {
+        let lines: Vec<&str> = slang.lines().map(str::trim).collect();
+        let Some(scratch) = lines.iter().find_map(|line| {
+            line.strip_prefix("groupshared float ")
+                .map(|rest| rest.split('[').next().unwrap().to_string())
+        }) else {
+            return true;
+        };
+        let read_root = format!("= {scratch}[0");
+        let write = format!("{scratch}[((uint)local)] =");
+        let mut pending_read = false;
+        for line in &lines {
+            if line.contains(&read_root) {
+                pending_read = true;
+            } else if line.contains("GroupMemoryBarrierWithGroupSync") {
+                pending_read = false;
+            } else if line.starts_with(&write) && pending_read {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[test]
+    fn exact_keeps_a_sequential_loop_and_relaxed_shares_one_workgroup_reduction() {
+        let region = norm_product(70, 300);
+        let exact = exact(&region);
+        let relaxed = relaxed(&region);
+        let exact_src = src(&exact);
+        let relaxed_src = src(&relaxed);
+        let threads = relaxed.kernel.workgroup_size[0];
+        assert!(threads.is_power_of_two());
+        assert!(!exact_src.contains("GroupMemoryBarrierWithGroupSync"), "{exact_src}");
+        assert!(!exact_src.contains(&format!("+ {threads})")), "{exact_src}");
+        assert_eq!(exact.estimate.barriers, 0);
+        assert_eq!(relaxed_src.matches("groupshared float").count(), 1, "{relaxed_src}");
+        assert_eq!(
+            relaxed_src.matches("GroupMemoryBarrierWithGroupSync").count(),
+            3,
+            "partials, the tree, and the broadcast fence: {relaxed_src}"
+        );
+        assert!(relaxed_src.contains(&format!("+ {threads})")), "{relaxed_src}");
+        assert!(relaxed_src.contains("< 300)"), "{relaxed_src}");
+        assert!(relaxed.workgroup_bytes >= threads * 4, "{}", relaxed.workgroup_bytes);
+        // One dynamic barrier per tree level, plus the partials and the fence.
+        assert_eq!(relaxed.estimate.barriers, 2 + u64::from(threads.ilog2()));
+        assert!(relaxed.estimate.serial < exact.estimate.serial);
+        assert!(root_reads_are_fenced(&relaxed_src), "{relaxed_src}");
+        let barrier = relaxed_src.find("GroupMemoryBarrierWithGroupSync").unwrap();
+        let valid = relaxed_src.find("if (valid)").unwrap();
+        assert!(
+            barrier < valid,
+            "the reduction is outside the per-element guard:\n{relaxed_src}"
+        );
+    }
+
+    #[test]
+    fn partials_cover_extents_the_workgroup_does_not_divide() {
+        for n in [1u32, 2, 3, 127, 128, 129, 255, 256, 257, 1000] {
+            let lowered = relaxed(&norm_product(5, n));
+            let slang = src(&lowered);
+            let threads = lowered.kernel.workgroup_size[0];
+            assert!(slang.contains(&format!("< {n})")), "n={n}: {slang}");
+            assert!(slang.contains(&format!("+ {threads})")), "n={n}: {slang}");
+            assert_eq!(slang.matches("groupshared float").count(), 1, "n={n}");
+            assert!(lowered.workgroup_bytes >= threads * 4, "n={n}");
+        }
+    }
+
+    #[test]
+    fn two_shared_reductions_fence_the_one_scratch_array() {
+        let (m, n) = (70u32, 300u32);
+        let mut region = Region::new();
+        let i = region.index("i");
+        let k = region.index("k");
+        let j = region.index("j");
+        let w = region.input("W", &[m, n], Storage::packed(ParcelId(0), &[m, n]));
+        let x = region.input("x", &[n], Storage::packed(ParcelId(1), &[n]));
+        let z = region.input("z", &[n], Storage::packed(ParcelId(3), &[n]));
+        region.output(
+            "y",
+            &[m],
+            &[i],
+            Term::sum(
+                k,
+                n,
+                Term::read(w, [i, k]) * (Term::read(x, [k]) * rms(j, n, x) * rms(j, n, z)),
+            ),
+            Storage::packed(ParcelId(2), &[m]),
+        );
+        let lowered = relaxed(&region);
+        let slang = src(&lowered);
+        assert_eq!(slang.matches("groupshared float").count(), 1, "{slang}");
+        assert_eq!(slang.matches("GroupMemoryBarrierWithGroupSync").count(), 6, "{slang}");
+        assert!(root_reads_are_fenced(&slang), "{slang}");
+        let threads = lowered.kernel.workgroup_size[0];
+        assert_eq!(lowered.estimate.barriers, 2 * (2 + u64::from(threads.ilog2())));
+        assert!(lowered.estimate.serial < exact(&region).estimate.serial);
+    }
+
+    #[test]
+    fn a_nested_reduction_is_shared_before_the_one_that_reads_it() {
+        let (m, n) = (70u32, 300u32);
+        let mut region = Region::new();
+        let i = region.index("i");
+        let k = region.index("k");
+        let j = region.index("j");
+        let q = region.index("q");
+        let w = region.input("W", &[m, n], Storage::packed(ParcelId(0), &[m, n]));
+        let x = region.input("x", &[n], Storage::packed(ParcelId(1), &[n]));
+        let mean = Term::sum(q, n, Term::read(x, [q])) / Term::lit(n as f32);
+        let centered = |v| Term::read(x, [v]) - mean.clone();
+        let variance = Term::sum(j, n, centered(j) * centered(j)) / Term::lit(n as f32);
+        let scale = (variance + Term::lit(1e-5)).sqrt().recip();
+        region.output(
+            "y",
+            &[m],
+            &[i],
+            Term::sum(k, n, Term::read(w, [i, k]) * (centered(k) * scale)),
+            Storage::packed(ParcelId(2), &[m]),
+        );
+        let lowered = relaxed(&region);
+        let slang = src(&lowered);
+        assert!(root_reads_are_fenced(&slang), "{slang}");
+        let threads = lowered.kernel.workgroup_size[0];
+        assert_eq!(lowered.estimate.barriers, 2 * (2 + u64::from(threads.ilog2())));
+        assert!(lowered.estimate.serial < exact(&region).estimate.serial);
+        // The mean is broadcast before the variance's partials are written.
+        let mean_root = slang.find("= g").unwrap();
+        let variance = slang[mean_root..].find("((uint)local)] =").unwrap();
+        let fence = slang[mean_root..].find("GroupMemoryBarrierWithGroupSync").unwrap();
+        assert!(fence < variance, "{slang}");
+    }
+
+    #[test]
+    fn sibling_reductions_in_one_term_are_each_counted_once() {
+        let (m, n) = (70u32, 300u32);
+        let mut region = Region::new();
+        let i = region.index("i");
+        let k = region.index("k");
+        let j = region.index("j");
+        let w = region.input("W", &[m, n], Storage::packed(ParcelId(0), &[m, n]));
+        let x = region.input("x", &[n], Storage::packed(ParcelId(1), &[n]));
+        let z = region.input("z", &[n], Storage::packed(ParcelId(3), &[n]));
+        let both = (Term::sum(j, n, Term::read(x, [j]) * Term::read(x, [j]))
+            + Term::sum(j, n, Term::read(z, [j]) * Term::read(z, [j])))
+        .sqrt()
+        .recip();
+        region.output(
+            "y",
+            &[m],
+            &[i],
+            Term::sum(k, n, Term::read(w, [i, k]) * (Term::read(x, [k]) * both)),
+            Storage::packed(ParcelId(2), &[m]),
+        );
+        let lowered = relaxed(&region);
+        assert!(root_reads_are_fenced(&src(&lowered)));
+        let per_thread = exact(&region).estimate;
+        assert!(
+            lowered.estimate.serial < per_thread.serial,
+            "{:?} vs {per_thread:?}",
+            lowered.estimate
+        );
+        let threads = lowered.kernel.workgroup_size[0];
+        assert_eq!(
+            lowered.estimate.barriers,
+            2 * (2 + u64::from(threads.ilog2())),
+            "{:?}",
+            lowered.estimate
+        );
+    }
+
+    #[test]
+    fn one_shared_reduction_serves_every_consumer() {
+        let (m, n) = (70u32, 300u32);
+        let mut region = Region::new();
+        let i = region.index("i");
+        let k = region.index("k");
+        let j = region.index("j");
+        let w = region.input("W", &[m, n], Storage::packed(ParcelId(0), &[m, n]));
+        let v = region.input("V", &[m, n], Storage::packed(ParcelId(3), &[m, n]));
+        let x = region.input("x", &[n], Storage::packed(ParcelId(1), &[n]));
+        let scale = rms(j, n, x);
+        region.output(
+            "y",
+            &[m],
+            &[i],
+            Term::sum(k, n, Term::read(w, [i, k]) * (Term::read(x, [k]) * scale.clone())),
+            Storage::packed(ParcelId(2), &[m]),
+        );
+        region.output(
+            "z",
+            &[m],
+            &[i],
+            Term::sum(k, n, Term::read(v, [i, k]) * (Term::read(x, [k]) * scale)),
+            Storage::packed(ParcelId(4), &[m]),
+        );
+        let lowered = relaxed(&region);
+        let slang = src(&lowered);
+        assert_eq!(slang.matches("groupshared float").count(), 1, "{slang}");
+        assert_eq!(slang.matches("GroupMemoryBarrierWithGroupSync").count(), 3, "{slang}");
+        let threads = lowered.kernel.workgroup_size[0];
+        assert_eq!(lowered.estimate.barriers, 2 + u64::from(threads.ilog2()));
+    }
+
+    #[test]
+    fn max_and_min_share_the_same_tree() {
+        for op in [ReduceOp::Max, ReduceOp::Min] {
+            let (m, n) = (8u32, 40u32);
+            let mut region = Region::new();
+            let i = region.index("i");
+            let k = region.index("k");
+            let j = region.index("j");
+            let w = region.input("W", &[m, n], Storage::packed(ParcelId(0), &[m, n]));
+            let x = region.input("x", &[n], Storage::packed(ParcelId(1), &[n]));
+            let reduced = Term::reduce(op, j, n, Term::read(x, [j]));
+            region.output(
+                "y",
+                &[m],
+                &[i],
+                Term::sum(k, n, Term::read(w, [i, k]) * (Term::read(x, [k]) + reduced)),
+                Storage::packed(ParcelId(2), &[m]),
+            );
+            let lowered = relaxed(&region);
+            let slang = src(&lowered);
+            let name = match op {
+                ReduceOp::Max => "max(",
+                ReduceOp::Min => "min(",
+                ReduceOp::Sum => unreachable!(),
+            };
+            assert!(slang.contains(name), "{op:?}: {slang}");
+            assert!(slang.contains("GroupMemoryBarrierWithGroupSync"), "{op:?}: {slang}");
+            assert!(!src(&exact(&region)).contains("GroupMemoryBarrierWithGroupSync"));
+            assert!(root_reads_are_fenced(&slang), "{op:?}: {slang}");
+        }
+    }
+
+    #[test]
+    fn a_reduction_under_a_select_stays_on_each_thread() {
+        let (m, n) = (8u32, 40u32);
+        let mut region = Region::new();
+        let i = region.index("i");
+        let k = region.index("k");
+        let j = region.index("j");
+        let w = region.input("W", &[m, n], Storage::packed(ParcelId(0), &[m, n]));
+        let x = region.input("x", &[n], Storage::packed(ParcelId(1), &[n]));
+        let scale = Term::select(
+            Affine::constant(0),
+            CmpOp::Lt,
+            Affine::constant(1),
+            Term::sum(j, n, Term::read(x, [j])),
+            Term::lit(0.0),
+        );
+        region.output(
+            "y",
+            &[m],
+            &[i],
+            Term::sum(k, n, Term::read(w, [i, k]) * (Term::read(x, [k]) * scale)),
+            Storage::packed(ParcelId(2), &[m]),
+        );
+        let slang = src(&relaxed(&region));
+        assert!(
+            !slang.contains("GroupMemoryBarrierWithGroupSync"),
+            "a select the recorded kernel may skip is not a workgroup reduction:\n{slang}"
+        );
+    }
+
+    #[test]
+    fn a_reduction_through_a_per_thread_index_is_not_one_workgroup_value() {
+        let (b, m, n, rows) = (4u32, 8u32, 64u32, 9i64);
+        let mut region = Region::new();
+        let bi = region.index("b");
+        let i = region.index("i");
+        let k = region.index("k");
+        let j = region.index("j");
+        let p = region.index_param("p", 0..rows);
+        let w = region.input("W", &[m, n], Storage::packed(ParcelId(0), &[m, n]));
+        // The gathered axis has stride zero and is read at this thread's `b`.
+        let e = region.input("E", &[b, n], Storage::strided(ParcelId(1), p * i64::from(n), &[0, 1]));
+        let row = |v| Term::read(e, [Affine::from(bi), Affine::from(v)]);
+        let scale = (Term::sum(j, n, row(j) * row(j)) / Term::lit(n as f32) + Term::lit(1e-5))
+            .sqrt()
+            .recip();
+        region.output(
+            "y",
+            &[b, m],
+            &[bi, i],
+            Term::sum(k, n, Term::read(w, [i, k]) * (row(k) * scale)),
+            Storage::packed(ParcelId(2), &[b, m]),
+        );
+        let source = IndexSource {
+            parcel: ParcelId(4),
+            element: Affine::from(bi),
+            element_type: crate::ElementType::U32,
+            add: 0,
+            modulus: None,
+            zero_if_outside: false,
+        };
+        let lowered = lower_on_with_rounding(&region, &[source], &Target::default(), false).unwrap();
+        let slang = src(&lowered);
+        assert!(
+            !slang.contains("GroupMemoryBarrierWithGroupSync"),
+            "threads of one workgroup load different rows:\n{slang}"
+        );
+    }
+
+    #[test]
+    fn a_workgroup_that_is_not_a_power_of_two_keeps_the_sequential_loop() {
+        let lowered = lower_with(&norm_product(5, 40), Schedule::Threads { workgroup: 96 }, &[]).unwrap();
+        let slang = src(&lowered);
+        assert!(!slang.contains("GroupMemoryBarrierWithGroupSync"), "{slang}");
+        assert_eq!(lowered.estimate.barriers, 0);
+        assert_eq!(lowered.kernel.workgroup_size, [96, 1, 1]);
     }
 }

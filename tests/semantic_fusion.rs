@@ -335,7 +335,9 @@ fn gemv_chain_covers_a_partial_workgroup() {
     if !stdlib_gemv(&device) {
         return;
     }
-    for (m, rank, k) in [(9u32, 5u32, 40u32), (13, 37, 32)] {
+    // Rank 37 no longer fuses: its lane tree is ten chunks, and those barriers cost
+    // more than the dispatch fusion would save.
+    for (m, rank, k) in [(9u32, 5u32, 40u32), (13, 7, 32), (15, 9, 40)] {
         let scheme = fused_matches_unfused(&device, &chain(m, rank, k), record_chain, 8);
         assert_one_semantic_region(&scheme, 2);
     }
@@ -2110,4 +2112,450 @@ fn eighteen_inputs_fuse_into_one_kernel() {
     init.push(Init::F32(TensorShape::vector(n), vec![0.0; n as usize]));
     let scheme = fused_matches_unfused(&device, &init, sum_inputs, 3);
     assert_eq!(scheme.executed_node_count(), 1, "{:?}", scheme.fusion_report());
+}
+
+// Shared workgroup reductions. Exact fusion stays bit-identical to the recorded
+// dispatches. Relaxed fusion may reassociate a scalar reduction across the workgroup,
+// so those runs are checked against an f64 value within the rounding bound of a sum,
+// not byte for byte.
+
+/// `γ_n` from Higham, with the same margin the chain model uses.
+fn shared_gamma(n: usize) -> f64 {
+    let u = f64::from(f32::EPSILON) / 2.0;
+    let nu = n.max(1) as f64 * u;
+    nu / (1.0 - nu) * (1.0 + 1.0e-9)
+}
+
+fn shared_rms(v: &[f32]) -> f64 {
+    let n = v.len() as f64;
+    1.0 / (v.iter().map(|&x| f64::from(x) * f64::from(x)).sum::<f64>() / n + 1e-5).sqrt()
+}
+
+fn shared_relaxed(
+    device: &Runtime,
+    init: &[Init],
+    record: impl Fn(&mut TensorRecorder<'_>, &[Tensor]) -> Recorded,
+) -> Twin {
+    let mut twin = Twin::new(device, init, record);
+    for (scheme, _, _) in &mut twin.runs {
+        scheme.set_arithmetic_policy(ArithmeticPolicy::Relaxed);
+    }
+    twin
+}
+
+/// Submit until fusion has settled, then read every tensor of every run as f32.
+fn shared_read(twin: &mut Twin) -> Vec<Vec<Vec<f32>>> {
+    twin.submit(3);
+    twin.settle();
+    let mut out = Vec::new();
+    for run in 0..twin.runs.len() {
+        twin.pin(run);
+        let (scheme, tensors, _) = &mut twin.runs[run];
+        let mut sub = scheme.submit().expect("submit");
+        out.push(
+            tensors
+                .iter()
+                .map(|tensor| (&mut sub >> tensor.buffer()).take::<f32>().expect("take").to_vec())
+                .collect(),
+        );
+    }
+    twin.pin(0);
+    out
+}
+
+/// Every run's `y` is within `γ_ops · Σ|term|` of `want`. A wrong association, such as
+/// a scratch race, misses this by orders of magnitude; ordinary reassociation does not.
+fn shared_near(what: &str, got: &[Vec<f32>], want: &[f64], magnitude: &[f64], ops: usize) {
+    for (run, y) in got.iter().enumerate() {
+        for (i, (&value, (&expected, &mag))) in y.iter().zip(want.iter().zip(magnitude)).enumerate() {
+            let bound = shared_gamma(ops) * mag + 4.0 * f64::from(f32::MIN_POSITIVE) * ops as f64;
+            let err = (f64::from(value) - expected).abs();
+            assert!(
+                err <= bound,
+                "{what}: run {run} y[{i}] = {value}, want {expected} (|err| {err:e} > bound {bound:e})"
+            );
+        }
+    }
+}
+
+fn record_rms_product(rec: &mut TensorRecorder<'_>, t: &[Tensor]) -> Recorded {
+    let square = rec.mul("square", t[1].view(), t[1].view())?;
+    let mean = rec.mean("mean", square.view(), 0)?;
+    let shifted = rec.add_scalar("eps", mean.view(), 1e-5)?;
+    let root = rec.sqrt("sqrt", shifted.view())?;
+    let scale = rec.reciprocal("scale", root.view())?;
+    let normalized = rec.mul("normalize", t[1].view(), scale.view())?;
+    rec.matmul_into("project", t[0].view(), normalized.view(), t[2].view())?;
+    Ok((vec![square, mean, shifted, root, scale, normalized], Vec::new()))
+}
+
+fn rms_product_init(rows: u32, inner: u32) -> (Vec<f32>, Vec<f32>, Vec<Init>) {
+    let w = data(1, rows * inner);
+    let x = data(2, inner);
+    let init = vec![
+        Init::F32(TensorShape::matrix(rows, inner), w.clone()),
+        Init::F32(TensorShape::vector(inner), x.clone()),
+        Init::F32(TensorShape::vector(rows), vec![0.0; rows as usize]),
+    ];
+    (w, x, init)
+}
+
+fn rms_reference(w: &[f32], x: &[f32], rows: usize, inner: usize) -> (Vec<f64>, Vec<f64>) {
+    let scale = shared_rms(x);
+    let want = (0..rows)
+        .map(|i| {
+            (0..inner)
+                .map(|k| f64::from(w[i * inner + k]) * f64::from(x[k]) * scale)
+                .sum()
+        })
+        .collect();
+    let magnitude = (0..rows)
+        .map(|i| {
+            (0..inner)
+                .map(|k| (f64::from(w[i * inner + k]) * f64::from(x[k]) * scale).abs())
+                .sum()
+        })
+        .collect();
+    (want, magnitude)
+}
+
+#[test]
+fn recorded_norm_product_stays_bit_exact_for_odd_lengths() {
+    let _gpu = gpu_lock();
+    let device = runtime();
+    if !stdlib_matmul(&device) {
+        return;
+    }
+    for inner in [1u32, 3, 31, 100, 129] {
+        let (_, _, init) = rms_product_init(70, inner);
+        let scheme = fused_matches_unfused(&device, &init, record_rms_product, 3);
+        if inner <= 100 {
+            assert_one_semantic_region(&scheme, 7);
+        }
+    }
+}
+
+#[test]
+fn relaxed_norm_product_matches_over_odd_and_short_lengths() {
+    let _gpu = gpu_lock();
+    let device = runtime();
+    if !stdlib_matmul(&device) {
+        return;
+    }
+    for (rows, inner) in [
+        (70u32, 1u32),
+        (70, 3),
+        (70, 31),
+        (70, 100),
+        (70, 127),
+        (70, 128),
+        (70, 129),
+        (70, 255),
+        (70, 256),
+        (70, 257),
+        (70, 1000),
+        (1, 257),
+        (3, 129),
+    ] {
+        let (w, x, init) = rms_product_init(rows, inner);
+        let mut twin = shared_relaxed(&device, &init, record_rms_product);
+        let outs = shared_read(&mut twin);
+        assert_one_semantic_region(twin.fused(), 7);
+        let (want, magnitude) = rms_reference(&w, &x, rows as usize, inner as usize);
+        let got: Vec<Vec<f32>> = outs.iter().map(|run| run[2].clone()).collect();
+        shared_near(
+            &format!("rows {rows} inner {inner}"),
+            &got,
+            &want,
+            &magnitude,
+            4 * inner as usize,
+        );
+    }
+}
+
+#[test]
+fn recorded_two_norms_stay_bit_exact() {
+    let _gpu = gpu_lock();
+    let device = runtime();
+    if !stdlib_matmul(&device) {
+        return;
+    }
+    let (rows, inner) = (70u32, 32u32);
+    let init = [
+        Init::F32(TensorShape::matrix(rows, inner), data(1, rows * inner)),
+        Init::F32(TensorShape::vector(inner), data(2, inner)),
+        Init::F32(
+            TensorShape::vector(inner),
+            data(3, inner).iter().map(|v| 4.0 * v + 3.0).collect(),
+        ),
+        Init::F32(TensorShape::vector(rows), vec![0.0; rows as usize]),
+    ];
+    let scheme = fused_matches_unfused(&device, &init, record_two_norms, 3);
+    assert_one_semantic_region(&scheme, 13);
+}
+
+#[test]
+fn relaxed_two_norms_in_one_factor_match() {
+    let _gpu = gpu_lock();
+    let device = runtime();
+    if !stdlib_matmul(&device) {
+        return;
+    }
+    let (rows, inner) = (70u32, 300u32);
+    let w = data(1, rows * inner);
+    let x = data(2, inner);
+    let z: Vec<f32> = data(3, inner).iter().map(|v| 4.0 * v + 3.0).collect();
+    let init = [
+        Init::F32(TensorShape::matrix(rows, inner), w.clone()),
+        Init::F32(TensorShape::vector(inner), x.clone()),
+        Init::F32(TensorShape::vector(inner), z.clone()),
+        Init::F32(TensorShape::vector(rows), vec![0.0; rows as usize]),
+    ];
+    let mut twin = shared_relaxed(&device, &init, record_two_norms);
+    let outs = shared_read(&mut twin);
+    assert_one_semantic_region(twin.fused(), 13);
+    let scale = shared_rms(&x) * shared_rms(&z);
+    let n = inner as usize;
+    let want: Vec<f64> = (0..rows as usize)
+        .map(|i| (0..n).map(|k| f64::from(w[i * n + k]) * f64::from(x[k]) * scale).sum())
+        .collect();
+    let magnitude: Vec<f64> = (0..rows as usize)
+        .map(|i| {
+            (0..n)
+                .map(|k| (f64::from(w[i * n + k]) * f64::from(x[k]) * scale).abs())
+                .sum()
+        })
+        .collect();
+    let got: Vec<Vec<f32>> = outs.iter().map(|run| run[3].clone()).collect();
+    shared_near("two norms", &got, &want, &magnitude, 6 * n);
+}
+
+fn record_two_norms(rec: &mut TensorRecorder<'_>, t: &[Tensor]) -> Recorded {
+    let mut made = Vec::new();
+    let mut scale_of = |rec: &mut TensorRecorder<'_>, v: &Tensor, tag: &str| -> Result<Tensor, GoldyError> {
+        let square = rec.mul(&format!("square {tag}"), v.view(), v.view())?;
+        let mean = rec.mean(&format!("mean {tag}"), square.view(), 0)?;
+        let shifted = rec.add_scalar(&format!("eps {tag}"), mean.view(), 1e-5)?;
+        let root = rec.sqrt(&format!("sqrt {tag}"), shifted.view())?;
+        let scale = rec.reciprocal(&format!("scale {tag}"), root.view())?;
+        made.extend([square, mean, shifted, root]);
+        Ok(scale)
+    };
+    let sx = scale_of(rec, &t[1], "x")?;
+    let sz = scale_of(rec, &t[2], "z")?;
+    let a = rec.mul("normalize x", t[1].view(), sx.view())?;
+    let b = rec.mul("normalize z", a.view(), sz.view())?;
+    rec.matmul_into("project", t[0].view(), b.view(), t[3].view())?;
+    made.extend([sx, sz, a, b]);
+    Ok((made, Vec::new()))
+}
+
+#[test]
+fn recorded_layernorm_product_stays_bit_exact() {
+    let _gpu = gpu_lock();
+    let device = runtime();
+    if !stdlib_matmul(&device) {
+        return;
+    }
+    let (rows, inner) = (70u32, 32u32);
+    let x: Vec<f32> = data(2, inner).iter().map(|v| v + 0.5).collect();
+    let init = [
+        Init::F32(TensorShape::matrix(rows, inner), data(1, rows * inner)),
+        Init::F32(TensorShape::vector(inner), x),
+        Init::F32(TensorShape::vector(rows), vec![0.0; rows as usize]),
+    ];
+    let scheme = fused_matches_unfused(&device, &init, record_layernorm_product, 3);
+    assert_one_semantic_region(&scheme, 9);
+}
+
+#[test]
+fn relaxed_layernorm_product_matches() {
+    let _gpu = gpu_lock();
+    let device = runtime();
+    if !stdlib_matmul(&device) {
+        return;
+    }
+    let (rows, inner) = (70u32, 300u32);
+    let w = data(1, rows * inner);
+    let x: Vec<f32> = data(2, inner).iter().map(|v| v + 0.5).collect();
+    let init = [
+        Init::F32(TensorShape::matrix(rows, inner), w.clone()),
+        Init::F32(TensorShape::vector(inner), x.clone()),
+        Init::F32(TensorShape::vector(rows), vec![0.0; rows as usize]),
+    ];
+    let mut twin = shared_relaxed(&device, &init, record_layernorm_product);
+    let outs = shared_read(&mut twin);
+    assert_one_semantic_region(twin.fused(), 9);
+    let n = inner as usize;
+    let mean = x.iter().map(|&v| f64::from(v)).sum::<f64>() / n as f64;
+    let centered: Vec<f32> = x.iter().map(|&v| (f64::from(v) - mean) as f32).collect();
+    let scale = shared_rms(&centered);
+    let want: Vec<f64> = (0..rows as usize)
+        .map(|i| {
+            (0..n)
+                .map(|k| f64::from(w[i * n + k]) * (f64::from(x[k]) - mean) * scale)
+                .sum()
+        })
+        .collect();
+    let magnitude: Vec<f64> = (0..rows as usize)
+        .map(|i| {
+            (0..n)
+                .map(|k| (f64::from(w[i * n + k]) * (f64::from(x[k]) - mean).abs() * scale).abs())
+                .sum()
+        })
+        .collect();
+    let got: Vec<Vec<f32>> = outs.iter().map(|run| run[2].clone()).collect();
+    shared_near("layernorm", &got, &want, &magnitude, 6 * n);
+}
+
+fn record_layernorm_product(rec: &mut TensorRecorder<'_>, t: &[Tensor]) -> Recorded {
+    let mean = rec.mean("mean", t[1].view(), 0)?;
+    let centered = rec.sub("center", t[1].view(), mean.view())?;
+    let square = rec.mul("square", centered.view(), centered.view())?;
+    let variance = rec.mean("variance", square.view(), 0)?;
+    let shifted = rec.add_scalar("eps", variance.view(), 1e-5)?;
+    let root = rec.sqrt("sqrt", shifted.view())?;
+    let scale = rec.reciprocal("scale", root.view())?;
+    let normalized = rec.mul("normalize", centered.view(), scale.view())?;
+    rec.matmul_into("project", t[0].view(), normalized.view(), t[2].view())?;
+    Ok((
+        vec![mean, centered, square, variance, shifted, root, scale, normalized],
+        Vec::new(),
+    ))
+}
+
+#[test]
+fn relaxed_one_norm_feeds_two_products() {
+    let _gpu = gpu_lock();
+    let device = runtime();
+    if !stdlib_matmul(&device) {
+        return;
+    }
+    let (q, k, inner) = (48u32, 16u32, 257u32);
+    let wq = data(1, q * inner);
+    let wk = data(5, k * inner);
+    let x = data(2, inner);
+    let init = [
+        Init::F32(TensorShape::matrix(q, inner), wq.clone()),
+        Init::F32(TensorShape::matrix(k, inner), wk.clone()),
+        Init::F32(TensorShape::vector(inner), x.clone()),
+        Init::F32(TensorShape::vector(q + k), vec![-3.0; (q + k) as usize]),
+    ];
+    let mut twin = shared_relaxed(&device, &init, |rec, t| {
+        let square = rec.mul("square", t[2].view(), t[2].view())?;
+        let mean = rec.mean("mean", square.view(), 0)?;
+        let shifted = rec.add_scalar("eps", mean.view(), 1e-5)?;
+        let root = rec.sqrt("sqrt", shifted.view())?;
+        let scale = rec.reciprocal("scale", root.view())?;
+        let normalized = rec.mul("normalize", t[2].view(), scale.view())?;
+        rec.matmul_into("query", t[0].view(), normalized.view(), t[3].view().narrow(0, 0, q)?)?;
+        rec.matmul_into("key", t[1].view(), normalized.view(), t[3].view().narrow(0, q, k)?)?;
+        Ok((vec![square, mean, shifted, root, scale, normalized], Vec::new()))
+    });
+    let outs = shared_read(&mut twin);
+    assert_one_semantic_region(twin.fused(), 8);
+    let scale = shared_rms(&x);
+    let n = inner as usize;
+    let row = |w: &[f32], rows: usize| -> (Vec<f64>, Vec<f64>) {
+        let want = (0..rows)
+            .map(|i| {
+                (0..n)
+                    .map(|kk| f64::from(w[i * n + kk]) * f64::from(x[kk]) * scale)
+                    .sum()
+            })
+            .collect();
+        let magnitude = (0..rows)
+            .map(|i| {
+                (0..n)
+                    .map(|kk| (f64::from(w[i * n + kk]) * f64::from(x[kk]) * scale).abs())
+                    .sum()
+            })
+            .collect();
+        (want, magnitude)
+    };
+    let (mut want, mut magnitude) = row(&wq, q as usize);
+    let (kw, km) = row(&wk, k as usize);
+    want.extend(kw);
+    magnitude.extend(km);
+    let got: Vec<Vec<f32>> = outs.iter().map(|run| run[3].clone()).collect();
+    shared_near("one norm, two products", &got, &want, &magnitude, 4 * n);
+}
+
+#[test]
+fn relaxed_chained_norm_products_match() {
+    let _gpu = gpu_lock();
+    let device = runtime();
+    if !stdlib_matmul(&device) {
+        return;
+    }
+    let (inner, mid, rows) = (129u32, 70u32, 33u32);
+    let w1 = data(1, mid * inner);
+    let w2 = data(4, rows * mid);
+    let x = data(2, inner);
+    let init = [
+        Init::F32(TensorShape::matrix(mid, inner), w1.clone()),
+        Init::F32(TensorShape::matrix(rows, mid), w2.clone()),
+        Init::F32(TensorShape::vector(inner), x.clone()),
+        Init::F32(TensorShape::vector(rows), vec![0.0; rows as usize]),
+    ];
+    let mut twin = shared_relaxed(&device, &init, |rec, t| {
+        let mut made = Vec::new();
+        let mut norm = |rec: &mut TensorRecorder<'_>, v: TensorView<'_>, tag: &str| -> Result<Tensor, GoldyError> {
+            let square = rec.mul(&format!("square {tag}"), v, v)?;
+            let mean = rec.mean(&format!("mean {tag}"), square.view(), 0)?;
+            let shifted = rec.add_scalar(&format!("eps {tag}"), mean.view(), 1e-5)?;
+            let root = rec.sqrt(&format!("sqrt {tag}"), shifted.view())?;
+            let scale = rec.reciprocal(&format!("scale {tag}"), root.view())?;
+            let out = rec.mul(&format!("normalize {tag}"), v, scale.view())?;
+            made.extend([square, mean, shifted, root, scale]);
+            Ok(out)
+        };
+        let a = norm(rec, t[2].view(), "x")?;
+        let h = rec.matmul("first", t[0].view(), a.view())?;
+        let b = norm(rec, h.view(), "h")?;
+        rec.matmul_into("second", t[1].view(), b.view(), t[3].view())?;
+        made.extend([a, h, b]);
+        Ok((made, Vec::new()))
+    });
+    let outs = shared_read(&mut twin);
+    assert!(
+        twin.fused()
+            .fusion_report()
+            .regions
+            .iter()
+            .any(|region| { region.status == FusionRegionStatus::Promoted && region.tier == FusionTier::Semantic }),
+        "{:?}",
+        twin.fused().fusion_report()
+    );
+    let n1 = inner as usize;
+    let scale1 = shared_rms(&x);
+    let hidden: Vec<f64> = (0..mid as usize)
+        .map(|j| {
+            (0..n1)
+                .map(|kk| f64::from(w1[j * n1 + kk]) * f64::from(x[kk]) * scale1)
+                .sum()
+        })
+        .collect();
+    let hidden_f32: Vec<f32> = hidden.iter().map(|&v| v as f32).collect();
+    let scale2 = shared_rms(&hidden_f32);
+    let n2 = mid as usize;
+    let want: Vec<f64> = (0..rows as usize)
+        .map(|i| (0..n2).map(|j| f64::from(w2[i * n2 + j]) * hidden[j] * scale2).sum())
+        .collect();
+    let hidden_mag: Vec<f64> = (0..mid as usize)
+        .map(|j| {
+            (0..n1)
+                .map(|kk| (f64::from(w1[j * n1 + kk]) * f64::from(x[kk]) * scale1).abs())
+                .sum()
+        })
+        .collect();
+    let magnitude: Vec<f64> = (0..rows as usize)
+        .map(|i| {
+            (0..n2)
+                .map(|j| (f64::from(w2[i * n2 + j]) * (hidden[j].abs() + hidden_mag[j]) * scale2).abs())
+                .sum()
+        })
+        .collect();
+    let got: Vec<Vec<f32>> = outs.iter().map(|run| run[3].clone()).collect();
+    shared_near("chained norms", &got, &want, &magnitude, 4 * (n1 + n2));
 }
