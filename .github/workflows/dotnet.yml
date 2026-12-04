@@ -102,6 +102,7 @@ jobs:
       with:
         name: native-${{ matrix.runtime }}
         path: dotnet/Goldy/runtimes/${{ matrix.runtime }}/native/*
+        retention-days: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 90 || 7 }}
 
   build-dotnet:
     name: Build and Test .NET
@@ -159,6 +160,7 @@ jobs:
       with:
         name: nuget-package
         path: ./nupkg/*.nupkg
+        retention-days: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 90 || 7 }}
 
   publish-nuget:
     name: Publish to NuGet

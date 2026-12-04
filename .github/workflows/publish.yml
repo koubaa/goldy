@@ -37,6 +37,7 @@ jobs:
         with:
           name: wheels-sdist
           path: python/dist
+          retention-days: ${{ (github.event_name == 'release' || startsWith(github.ref, 'refs/tags/') || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && 90 || 7 }}
 
   # Build wheels for Linux x86_64
   build-linux-x86_64:
@@ -66,6 +67,7 @@ jobs:
         with:
           name: wheels-linux-x86_64
           path: python/dist
+          retention-days: ${{ (github.event_name == 'release' || startsWith(github.ref, 'refs/tags/') || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && 90 || 7 }}
 
   # Build wheels for Linux aarch64 (native ARM runner)
   build-linux-aarch64:
@@ -95,6 +97,7 @@ jobs:
         with:
           name: wheels-linux-aarch64
           path: python/dist
+          retention-days: ${{ (github.event_name == 'release' || startsWith(github.ref, 'refs/tags/') || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && 90 || 7 }}
 
   # Build wheels for Windows x64
   build-windows:
@@ -125,6 +128,7 @@ jobs:
         with:
           name: wheels-windows-x64
           path: python/dist
+          retention-days: ${{ (github.event_name == 'release' || startsWith(github.ref, 'refs/tags/') || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && 90 || 7 }}
 
   # Build wheels for macOS x86_64
   build-macos-x86_64:
@@ -153,6 +157,7 @@ jobs:
         with:
           name: wheels-macos-x86_64
           path: python/dist
+          retention-days: ${{ (github.event_name == 'release' || startsWith(github.ref, 'refs/tags/') || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && 90 || 7 }}
 
   # Build wheels for macOS aarch64 (Apple Silicon)
   build-macos-aarch64:
@@ -181,6 +186,7 @@ jobs:
         with:
           name: wheels-macos-aarch64
           path: python/dist
+          retention-days: ${{ (github.event_name == 'release' || startsWith(github.ref, 'refs/tags/') || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && 90 || 7 }}
 
   # Publish all wheels + sdist to PyPI
   publish:
