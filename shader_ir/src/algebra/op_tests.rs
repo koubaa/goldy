@@ -793,6 +793,19 @@ fn a_reduction_prologue_stays_inside_a_factor() {
     let slang = source(&lowered);
     assert_eq!(slang.matches("while (").count(), 5, "{slang}");
     assert_eq!(slang.matches("sqrt(").count(), 2, "{slang}");
+
+    // Reassociation may compute the scale's reduction once per workgroup. Exact
+    // lowering above keeps a sequential loop on every thread.
+    let relaxed = source(&lower_graph_relaxed(&graph, &[], &Target::default(), ContractionPrecision::Exact).unwrap());
+    assert!(relaxed.contains("GroupMemoryBarrierWithGroupSync"), "{relaxed}");
+    assert!(
+        relaxed.contains("+ 128)"),
+        "the partials stride by the workgroup: {relaxed}"
+    );
+    assert!(
+        !slang.contains("+ 128)"),
+        "exact lowering keeps the sequential step: {slang}"
+    );
 }
 
 #[test]

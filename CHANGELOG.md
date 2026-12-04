@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A fused sequential reduction that every element shares is computed once per workgroup**
+  when fusion may reassociate. The threads split its extent, combine the partials in
+  shared memory, and broadcast the result, instead of each thread repeating the whole
+  reduction. Exact fusion still reduces it sequentially on each thread, so a fused
+  kernel keeps the recorded association.
+
 ### Changed
 
 - **Automatic fusion stays off on CPU-emulated devices** — `RuntimeCapabilities::cpu_emulated`
