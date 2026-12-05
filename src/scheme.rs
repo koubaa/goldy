@@ -2629,8 +2629,10 @@ impl Scheme {
 
     /// Whether a later submit may still change what this scheme runs with nothing else
     /// changing: a specialized variant or fused kernel is compiling or waiting to be
-    /// swapped in, or automatic fusion has yet to plan.
+    /// swapped in, or this scheme has been submitted and its fusion plan is not made yet.
     ///
+    /// A scheme that has never been submitted has no fusion work outstanding, and neither
+    /// does one whose recorded structure changed and has not survived a submit since.
     /// Submits never wait for these compiles. Each submit runs what the scheme recorded
     /// until a compile lands, and the first submit after it lands swaps the result in. A
     /// caller that wants the steady state keeps submitting until this returns `false`;
@@ -10261,6 +10263,68 @@ mod fusion_plan_tests {
         let fused = executed(&scheme, 0);
         assert_eq!(fused.label.as_str(), "scale+bias");
         assert_eq!(fused.bindings.len(), 3, "one binding per distinct parcel");
+    }
+
+    /// Two schemes bind the same parcels. Each one's fusion phase is its own.
+    #[test]
+    fn an_unsubmitted_scheme_is_not_pending_and_siblings_settle_apart() {
+        let _pins = pins(false);
+        let device = runtime();
+        let k = kernels(&device);
+        let p = parcels(&device, 4);
+        let ctx = device.create_context().unwrap();
+        let mut first = fusing(&ctx);
+        let mut second = fusing(&ctx);
+        record_chain(&mut first, &k, &p);
+        record_chain(&mut second, &k, &p);
+
+        assert!(!first.compiles_pending(), "never submitted");
+        assert!(!second.compiles_pending(), "never submitted");
+
+        frame(&mut first);
+        assert!(first.compiles_pending(), "submitted, and the plan is not made yet");
+        assert!(statuses(&first).is_empty(), "the first submit does not plan");
+        assert!(!second.compiles_pending(), "the other scheme was not submitted");
+
+        frame(&mut first);
+        assert_eq!(statuses(&first), [FusionRegionStatus::Compiling]);
+        assert!(first.compiles_pending(), "the fused compile has not been promoted");
+        assert!(!second.compiles_pending());
+
+        frame(&mut first);
+        assert_eq!(statuses(&first), [FusionRegionStatus::Promoted]);
+        assert!(!first.compiles_pending(), "promoted");
+        assert_eq!(first.replay_stats().fusion_promotions, 1);
+        assert!(!second.compiles_pending());
+
+        frame(&mut second);
+        assert!(
+            second.compiles_pending(),
+            "this scheme's own submit leaves its plan unmade"
+        );
+        assert!(!first.compiles_pending(), "the settled scheme stays settled");
+        frame(&mut second);
+        assert_eq!(statuses(&second), [FusionRegionStatus::Compiling]);
+        assert!(second.compiles_pending());
+        assert!(!first.compiles_pending());
+        frame(&mut second);
+        assert_eq!(statuses(&second), [FusionRegionStatus::Promoted]);
+        assert!(!second.compiles_pending());
+        assert!(!first.compiles_pending());
+
+        k.shift
+            .invoke(&p[2], &p[3], 64)
+            .over_1d(64)
+            .record(&mut first, "shift")
+            .unwrap();
+        assert!(
+            !first.compiles_pending(),
+            "a structural change has not survived a submit, so nothing is unplanned or compiling"
+        );
+        assert!(!second.compiles_pending());
+        frame(&mut first);
+        assert!(first.compiles_pending(), "that submit leaves the new plan unmade");
+        assert!(!second.compiles_pending());
     }
 
     #[test]

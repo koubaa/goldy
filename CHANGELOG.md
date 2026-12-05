@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`Scheme::compiles_pending` follows the fusion phases that have work outstanding.**
+  A scheme that has never been submitted is not pending, and recording more before
+  that first submit leaves it so. Once a submit has run, fusion is unplanned until
+  the next submit plans, then compiling until those compiles land and a later submit
+  promotes them. Only those two phases report pending. A structural change after a
+  submit returns to settling, which is not pending until the submit that follows has
+  survived. Submits still never wait on a background compile. Each scheme has its own
+  phase: submitting one does not make another pending, and does not settle another.
+
 - **A fused sequential reduction that every element shares is computed once per workgroup**
   when fusion may reassociate. The threads split its extent, combine the partials in
   shared memory, and broadcast the result, instead of each thread repeating the whole
@@ -181,7 +190,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **`Scheme::compiles_pending`** — whether a later submit may still change what the scheme
   runs with nothing else changing: a specialized variant or fused kernel is compiling or
-  compiled and not yet swapped in, or automatic fusion has yet to plan. Submits never wait
+  compiled and not yet swapped in, or a submitted scheme's fusion plan is not made yet.
+  A scheme that has never been submitted is not pending. Submits never wait
   for these compiles; a caller that wants the steady state, such as a benchmark before its
   timed loop, submits back to back until it returns `false`, with no wait or sleep.
 
