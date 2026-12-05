@@ -391,7 +391,15 @@ impl Plan {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
+    /// Recorded, and no submit has asked this planner to run.
+    ///
+    /// Recording more before the first submit stays here. A scheme in this phase has
+    /// no fusion work outstanding.
+    Unsubmitted,
     /// The recorded structure changed since the last submit.
+    ///
+    /// The submit that follows moves this to [`Phase::Unplanned`] when it ends. Until
+    /// that submit, nothing is compiling and nothing is waiting to be planned.
     Settling,
     /// The structure survived a submit; the next submit plans.
     Unplanned,
@@ -536,7 +544,7 @@ impl Drop for FusionPlanner {
 impl FusionPlanner {
     pub(crate) fn new(compiles: Arc<CompileCache>, resource_limit: usize) -> Self {
         Self {
-            phase: Phase::Settling,
+            phase: Phase::Unsubmitted,
             regions: Vec::new(),
             rejected: Vec::new(),
             compiles,
@@ -610,7 +618,12 @@ impl FusionPlanner {
     ///
     /// Returns the promoted plan, which the scheme must revert.
     pub(crate) fn reset(&mut self) -> Option<Plan> {
-        self.phase = Phase::Settling;
+        // A scheme that has never been submitted is still unsubmitted after its
+        // recording changes. Once a submit has run, a structural change waits out
+        // one submit before the next one plans.
+        if self.phase != Phase::Unsubmitted {
+            self.phase = Phase::Settling;
+        }
         self.regions.clear();
         self.rejected.clear();
         self.faulted.clear();
@@ -639,15 +652,21 @@ impl FusionPlanner {
     }
 
     pub(crate) fn end_submit(&mut self) {
-        if self.phase == Phase::Settling {
+        if matches!(self.phase, Phase::Unsubmitted | Phase::Settling) {
             self.phase = Phase::Unplanned;
         }
     }
 
-    /// Whether a later submit may still plan or promote with no structural change in
-    /// between: the plan is not made yet, or its compiles have not all landed.
+    /// Whether a later submit may still plan or promote, with no structural change in
+    /// between.
+    ///
+    /// [`Phase::Unplanned`] has survived a submit and has not planned yet.
+    /// [`Phase::Compiling`] has planned and is waiting for those compiles to land.
+    /// [`Phase::Unsubmitted`] has never been submitted, and [`Phase::Settling`] is a
+    /// structural change that the next submit has not yet survived: neither has fusion
+    /// work outstanding. [`Phase::Settled`] is done until the structure changes.
     pub(crate) fn is_settling(&self) -> bool {
-        self.phase != Phase::Settled
+        matches!(self.phase, Phase::Unplanned | Phase::Compiling)
     }
 
     fn join_workers(&mut self) {
