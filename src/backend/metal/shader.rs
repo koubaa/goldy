@@ -346,7 +346,7 @@ pub(super) fn patch_vertex_msl_entry_point_params(msl: &str) -> String {
 }
 
 /// Compile a shader stage to MSL and create a Metal library.
-fn compile_stage_with_reflection(
+pub(super) fn compile_stage_with_reflection(
     slang_compiler: &SlangCompiler,
     device: &MTLDevice,
     desc: &ShaderStageCompileDesc<'_>,
@@ -581,8 +581,8 @@ pub(super) fn ensure_stage_compiled(
         optimization_level: scratch.optimization_level,
     };
 
-    let compiler = state.slang_compiler_mut_or_init()?;
-    let (library, reflection) = compile_stage_with_reflection(compiler, &mtl_dev, &compile_desc)?;
+    let compiler = state.slang_compiler_or_init()?;
+    let (library, reflection) = compile_stage_with_reflection(&compiler, &mtl_dev, &compile_desc)?;
 
     let shader = state
         .shaders

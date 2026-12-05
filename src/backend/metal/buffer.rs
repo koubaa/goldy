@@ -208,6 +208,7 @@ fn insert_buffer_common(
             access,
             view_byte_offset,
             is_withdraw_staging: false,
+            is_deposit_staging: false,
             texture_copy_footprint: None,
         },
     );
@@ -466,6 +467,7 @@ pub(super) fn create_view(
             access: BufferKind::Scattered,
             view_byte_offset: Some(offset),
             is_withdraw_staging: false,
+            is_deposit_staging: false,
             texture_copy_footprint: None,
         },
     );
@@ -583,6 +585,7 @@ pub(super) fn resize(
             access: old_state.access,
             view_byte_offset: None,
             is_withdraw_staging: false,
+            is_deposit_staging: false,
             texture_copy_footprint: None,
         },
     );
@@ -714,7 +717,14 @@ pub(super) fn cpu_writable_flat_slice(
 /// flagged `STAGE_FLATTEN` overflow even when the actual flatten output was tiny — only
 /// visible around scene transitions where the previous frame's config had happened to be
 /// re-uploaded into the same pool-recycled physical buffer.
-pub(super) fn write(state: &MetalState, buffer_handle: BufferHandle, offset: u64, data: &[u8]) -> Result<()> {
+/// Encode and commit the queue-ordered blit for an imperative write without blocking,
+/// returning a wait closure to run after the caller releases the backend mutex.
+pub(super) fn write_start(
+    state: &MetalState,
+    buffer_handle: BufferHandle,
+    offset: u64,
+    data: &[u8],
+) -> Result<Option<crate::backend::BufferOpWait>> {
     let buffer = state.buffers.get(&buffer_handle).context("Invalid buffer handle")?;
 
     if offset + data.len() as u64 > buffer.size {
@@ -722,7 +732,7 @@ pub(super) fn write(state: &MetalState, buffer_handle: BufferHandle, offset: u64
     }
 
     if data.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
 
     if buffer.placement.host_mapped() {
@@ -733,34 +743,47 @@ pub(super) fn write(state: &MetalState, buffer_handle: BufferHandle, offset: u64
     }
 
     if buffer.flags.contains(BufferFlags::CPU_WRITABLE) && buffer.placement.host_mapped() {
-        return Ok(());
+        return Ok(None);
     }
 
     let device_handle = buffer.device_handle;
     let logical_device = state.devices.get(&device_handle).context("Invalid device handle")?;
+    let dst_buffer = buffer.buffer.clone();
 
     // Allocate a transient staging buffer (shared storage) populated with the
     // same bytes and emit a blit `copy_from_buffer` into the destination on
     // the device queue. Because this blit is committed to the same queue as
     // all subsequent compute dispatches, Metal serializes it with them and
-    // the GPU is guaranteed to observe the new bytes. The staging buffer is
-    // retained only by the command buffer's autorelease pool, so it is
-    // dropped as soon as the blit completes.
-    let staging = logical_device.device.new_buffer_with_data(
-        data.as_ptr() as *const _,
-        data.len() as u64,
-        MTLResourceOptions::StorageModeShared,
-    );
+    // the GPU is guaranteed to observe the new bytes.
+    let (staging, command_buffer) = objc::rc::autoreleasepool(|| {
+        let staging = logical_device.device.new_buffer_with_data(
+            data.as_ptr() as *const _,
+            data.len() as u64,
+            MTLResourceOptions::StorageModeShared,
+        );
 
-    let command_buffer = logical_device.command_queue.new_command_buffer();
-    let blit = command_buffer.new_blit_command_encoder();
-    blit.copy_from_buffer(&staging, 0, &buffer.buffer, offset, data.len() as u64);
-    blit.end_encoding();
+        let command_buffer = logical_device.command_queue.new_command_buffer().to_owned();
+        let blit = command_buffer.new_blit_command_encoder();
+        blit.copy_from_buffer(&staging, 0, &dst_buffer, offset, data.len() as u64);
+        blit.end_encoding();
+        command_buffer.commit();
+        (staging, command_buffer)
+    });
+
     // Imperative writes are not stamped into `slot_last_seen` / the submission
-    // timeline. Wait so heap memory cannot be recycled while this blit is live.
-    command_buffer.commit();
-    command_buffer.wait_until_completed();
+    // timeline. Wait off the backend lock so heap memory cannot be recycled while
+    // this blit is live without pinning concurrent submitters behind a busy queue.
+    Ok(Some(Box::new(move || {
+        command_buffer.wait_until_completed();
+        drop(staging);
+        drop(dst_buffer);
+    })))
+}
 
+pub(super) fn write(state: &MetalState, buffer_handle: BufferHandle, offset: u64, data: &[u8]) -> Result<()> {
+    if let Some(wait) = write_start(state, buffer_handle, offset, data)? {
+        wait();
+    }
     Ok(())
 }
 
@@ -771,7 +794,11 @@ pub(super) fn size(state: &MetalState, buffer_handle: BufferHandle) -> u64 {
 
 /// Get the bindless index for a buffer.
 pub(super) fn bindless_index(state: &MetalState, buffer_handle: BufferHandle) -> Option<u32> {
-    state.buffers.get(&buffer_handle).map(|b| b.arg_buffer_index)
+    state
+        .buffers
+        .get(&buffer_handle)
+        .filter(|b| !b.is_withdraw_staging && !b.is_deposit_staging)
+        .map(|b| b.arg_buffer_index)
 }
 
 /// Fill buffer region with zeros.
@@ -809,13 +836,15 @@ pub(super) fn bindless_index(state: &MetalState, buffer_handle: BufferHandle) ->
 /// `slot_last_seen`, so without a wait the heap could recycle this memory
 /// while the blit is still live (descriptor/heap aliasing under parallel
 /// contexts). Graph `ClearBuffer` nodes go through the timeline path instead.
-pub(super) fn clear(
+/// Encode and commit the queue-ordered fill blit for an imperative clear without
+/// blocking, returning a wait closure to run after the caller releases the backend mutex.
+pub(super) fn clear_start(
     state: &MetalState,
     device_handle: DeviceHandle,
     buffer_handle: BufferHandle,
     offset: u64,
     size: u64,
-) -> Result<()> {
+) -> Result<Option<crate::backend::BufferOpWait>> {
     let buffer = state.buffers.get(&buffer_handle).context("Invalid buffer handle")?;
 
     let clear_size = super::super::shared::resolve_clear_size(buffer.size, offset, size);
@@ -825,7 +854,7 @@ pub(super) fn clear(
     }
 
     if clear_size == 0 {
-        return Ok(());
+        return Ok(None);
     }
 
     if buffer.placement.host_mapped() {
@@ -836,15 +865,34 @@ pub(super) fn clear(
     }
 
     let logical_device = state.devices.get(&device_handle).context("Invalid device handle")?;
+    let dst_buffer = buffer.buffer.clone();
 
-    let command_buffer = logical_device.command_queue.new_command_buffer();
-    let blit = command_buffer.new_blit_command_encoder();
-    let range = mtl::NSRange::new(offset, clear_size);
-    blit.fill_buffer(&buffer.buffer, range, 0);
-    blit.end_encoding();
-    command_buffer.commit();
-    command_buffer.wait_until_completed();
+    let command_buffer = objc::rc::autoreleasepool(|| {
+        let command_buffer = logical_device.command_queue.new_command_buffer().to_owned();
+        let blit = command_buffer.new_blit_command_encoder();
+        let range = mtl::NSRange::new(offset, clear_size);
+        blit.fill_buffer(&dst_buffer, range, 0);
+        blit.end_encoding();
+        command_buffer.commit();
+        command_buffer
+    });
 
+    Ok(Some(Box::new(move || {
+        command_buffer.wait_until_completed();
+        drop(dst_buffer);
+    })))
+}
+
+pub(super) fn clear(
+    state: &MetalState,
+    device_handle: DeviceHandle,
+    buffer_handle: BufferHandle,
+    offset: u64,
+    size: u64,
+) -> Result<()> {
+    if let Some(wait) = clear_start(state, device_handle, buffer_handle, offset, size)? {
+        wait();
+    }
     Ok(())
 }
 
@@ -878,6 +926,51 @@ pub(super) fn alloc_readback_buffer(
             access: BufferKind::Scattered,
             view_byte_offset: None,
             is_withdraw_staging: true,
+            is_deposit_staging: false,
+            texture_copy_footprint: None,
+        },
+    );
+    Ok(handle)
+}
+
+/// Allocate a shared-storage staging buffer for exchange-local deposit copies
+/// (no active-heap sub-allocation, no argument-buffer slot, no compute residency).
+///
+/// Deposit staging backings are exclusively blit sources (`CopyBuffer` /
+/// `CopyBufferToTextureParcel`) and are never read through the bindless argument
+/// buffer. Keeping them off the active compute `MTLHeap` and global `argument_buffer`
+/// avoids synchronizing against an in-flight command buffer that has those resources
+/// bound when a new staging backing is allocated mid-flight.
+pub(super) fn alloc_deposit_staging_buffer(
+    state: &mut MetalState,
+    device_handle: DeviceHandle,
+    size: u64,
+) -> Result<BufferHandle> {
+    let logical_device = state.devices.get(&device_handle).context("Invalid device handle")?;
+    let buffer = logical_device.device.new_buffer(
+        size,
+        MTLResourceOptions::StorageModeShared | MTLResourceOptions::CPUCacheModeDefaultCache,
+    );
+    debug_assert_not_managed(&buffer);
+    let handle = state.next_buffer_handle;
+    state.next_buffer_handle += 1;
+    state.buffers.insert(
+        handle,
+        BufferState {
+            device_handle,
+            buffer,
+            size,
+            allocation_size: size,
+            is_device_allocated: true,
+            placement: crate::backend::metal_storage::MetalBufferPlacement::SharedDevice,
+            arg_buffer_index: 0,
+            flags: BufferFlags::CPU_WRITABLE,
+            element_stride: None,
+            parent_for_view: None,
+            access: BufferKind::Scattered,
+            view_byte_offset: None,
+            is_withdraw_staging: false,
+            is_deposit_staging: true,
             texture_copy_footprint: None,
         },
     );

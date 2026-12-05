@@ -5095,6 +5095,174 @@ mod imp {
         );
     }
 
+    fn expected_spin_hash(tag: u32, iters: u32) -> u32 {
+        let mut acc = tag.wrapping_mul(2_654_435_761).wrapping_add(1_013_904_223);
+        for _ in 0..iters {
+            acc = acc.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        }
+        acc
+    }
+
+    /// Submitting a deposit-backed scheme with a brand-new staging backing (unseen
+    /// `slot_key`) while the previous submission is still in flight must NOT stall
+    /// the CPU waiting for the previous submission to retire.
+    fn scheme_deposit_new_slot_key_does_not_stall_on_inflight_submission(device: &Runtime) {
+        // Software/synchronous backends execute synchronously on submit, so
+        // `sub1.is_settled()` is always true immediately after `submit()`.
+        if matches!(device.backend_type(), BackendType::Cpu | BackendType::WebGpu) {
+            return;
+        }
+
+        const SPIN_SHADER: &str = r#"
+import goldy_exp;
+
+[goldy_compute]
+[numthreads(1, 1, 1)]
+void cs_main(BufRO<uint> input, Scattered<uint> output) {
+    uint tag = input[0];
+    uint iters = input[1];
+    uint acc = tag * 2654435761u + 1013904223u;
+    for (uint i = 0u; i < iters; i++) {
+        acc = acc * 1664525u + 1013904223u;
+    }
+    output[tag] = acc;
+}
+"#;
+
+        let shader = ShaderModule::from_slang(device, SPIN_SHADER).expect("spin shader");
+        let pipeline = ComputePipeline::new(device, &shader).expect("spin pipeline");
+
+        // Warm up the pipeline once so calibration measures GPU execution time, not
+        // driver/LLVM shader JIT compilation.
+        let cal_ctx = device.create_context().expect("cal context");
+        let cal_out = device
+            .acquire_buffer_with_data(&[0u32; 4], BufferKind::Scattered)
+            .expect("cal_out");
+        {
+            let warm_in = device
+                .acquire_buffer_with_data(&[0u32, 1u32], BufferKind::Scattered)
+                .expect("warm_in");
+            let mut s = Scheme::new(&cal_ctx);
+            s.node("warm", &pipeline)
+                .with_parcel(&warm_in, NodeAccess::Read)
+                .with_parcel(&cal_out, NodeAccess::Write)
+                .dispatch(1, 1, 1);
+            s.submit()
+                .expect("warm submit")
+                .wait_until_settled()
+                .expect("warm wait");
+        }
+
+        // Calibrate iteration count so a single dispatch takes ~120-250ms on this device
+        // (fast enough for CI, long enough that a non-blocking submit returns well before
+        // the GPU finishes even under debug/validation layers).
+        let mut iters: u32 = 65_536;
+        let mut cal_ms = 0.0f64;
+        for _ in 0..15 {
+            let cal_in = device
+                .acquire_buffer_with_data(&[0u32, iters], BufferKind::Scattered)
+                .expect("cal_in");
+            let mut s = Scheme::new(&cal_ctx);
+            s.node("cal", &pipeline)
+                .with_parcel(&cal_in, NodeAccess::Read)
+                .with_parcel(&cal_out, NodeAccess::Write)
+                .dispatch(1, 1, 1);
+            let t0 = std::time::Instant::now();
+            let sub = s.submit().expect("cal submit");
+            sub.wait_until_settled().expect("cal wait");
+            cal_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            if cal_ms >= 120.0 || iters >= 134_217_728 {
+                break;
+            }
+            iters = iters.saturating_mul(2);
+        }
+
+        let ctx = device.create_context().expect("create_context");
+        let input_buf = device
+            .acquire_buffer(16, BufferKind::Scattered, Some(4), BufferFlags::empty(), None)
+            .expect("input_buf");
+        let output_buf = device
+            .acquire_buffer_with_data(&[0u32; 8], BufferKind::Scattered)
+            .expect("output_buf");
+
+        let mut scheme = Scheme::new(&ctx);
+        let deposit = MemoryExchange::new(&ctx)
+            .bind_deposit(&mut scheme, DepositTarget::buffer(&input_buf, 8))
+            .expect("bind_deposit");
+        scheme
+            .node("spin", &pipeline)
+            .with_parcel(&input_buf, NodeAccess::Read)
+            .with_parcel(&output_buf, NodeAccess::Write)
+            .dispatch(1, 1, 1);
+
+        // Frame 1: records slot_key #0 and leaves GPU busy for ~cal_ms.
+        deposit.write(0, bytemuck::cast_slice(&[1u32, iters])).expect("write 1");
+        let sub1 = scheme.submit().expect("submit 1");
+        assert_eq!(ctx.deposit_staging_alloc_count(), 1);
+        assert!(
+            !sub1.is_settled(),
+            "calibrated GPU dispatch ({cal_ms:.1}ms) should still be in flight right after submit 1"
+        );
+
+        // Frame 2: deposit allocates a fresh backing (#2) because sub1 is still in flight.
+        // Recording this brand-new slot_key must NOT block waiting for sub1 to retire.
+        deposit.write(0, bytemuck::cast_slice(&[2u32, iters])).expect("write 2");
+        assert_eq!(
+            ctx.deposit_staging_alloc_count(),
+            2,
+            "in-flight sub1 must force deposit.write to allocate backing #2"
+        );
+        let t2 = std::time::Instant::now();
+        let _sub2 = scheme.submit().expect("submit 2");
+        let sub2_ms = t2.elapsed().as_secs_f64() * 1000.0;
+        let sub1_settled_after_sub2 = sub1.is_settled();
+
+        // Frame 3: if submit 2 did not drain sub1, both backings #1 and #2 are still in flight
+        // so deposit.write allocates backing #3 and overlaps all three submissions.
+        deposit.write(0, bytemuck::cast_slice(&[3u32, iters])).expect("write 3");
+        let allocs_before_sub3 = ctx.deposit_staging_alloc_count();
+        let mut sub3 = scheme.submit().expect("submit 3");
+
+        assert!(
+            !sub1_settled_after_sub2,
+            "submit 2 with a brand-new deposit slot_key stalled waiting for sub1 to retire \
+             (sub2 took {sub2_ms:.1}ms vs calibrated GPU work {cal_ms:.1}ms)"
+        );
+        assert_eq!(
+            allocs_before_sub3, 3,
+            "frame 3 should see both prior backings still in flight and allocate backing #3 \
+             (if submit 2 stalled on sub1, backing #1 retired early and allocs stayed at 2)"
+        );
+
+        // Wait for all three overlapping submissions and verify none corrupted each other.
+        let got = read_grant_u32(&mut sub3, &output_buf, 8);
+        assert_eq!(got[1], expected_spin_hash(1, iters), "frame 1 output mismatch");
+        assert_eq!(got[2], expected_spin_hash(2, iters), "frame 2 output mismatch");
+        assert_eq!(got[3], expected_spin_hash(3, iters), "frame 3 output mismatch");
+        assert_eq!(scheme.replay_stats().records, 3, "one retained CB per distinct backing");
+
+        // Steady-state replay: subsequent submissions reuse settled backings with zero records.
+        for tag in 4u32..=6 {
+            deposit
+                .write(0, bytemuck::cast_slice(&[tag, 1u32]))
+                .expect("steady write");
+            let mut sub = scheme.submit().expect("steady submit");
+            let out = read_grant_u32(&mut sub, &output_buf, 8);
+            assert_eq!(out[tag as usize], expected_spin_hash(tag, 1));
+        }
+        assert_eq!(
+            scheme.replay_stats().records,
+            3,
+            "steady-state submits reusing settled backings must not re-record"
+        );
+        #[cfg(not(feature = "metal"))]
+        assert!(
+            scheme.replay_stats().resubmit_hits >= 3,
+            "steady-state submits must hit retained replay (got {:?})",
+            scheme.replay_stats()
+        );
+    }
+
     /// Compute integration gate for all shipped backends, including CUDA-only builds:
     /// `cargo test --no-default-features --features cuda --test scheme_compute_integration`
     pub fn run() {
@@ -5250,6 +5418,7 @@ mod imp {
         trial!(scheme_cpu_dispatch_only_scheme);
         trial_retain!(scheme_include_child_dispatch_retains);
         trial_retain!(scheme_host_sink_realizes_zero_copy_mapped_view_and_gates_replay);
+        trial_retain!(scheme_deposit_new_slot_key_does_not_stall_on_inflight_submission);
 
         let mut args = libtest_mimic::Arguments::from_args();
         crate::submission::clamp_test_threads(&mut args, &device);

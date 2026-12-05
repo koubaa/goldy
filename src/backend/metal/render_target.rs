@@ -81,14 +81,12 @@ pub(super) fn render_to(
     let (staging_data, lowered_commands, has_bindings) =
         super::frame_table::prepare_render_commands(state.validation, &state.buffers, &state.pipelines, commands)?;
 
-    let completed = super::context::device_retired(state, device_handle);
     let prologue_row = if has_bindings {
         Some(super::frame_table::run_prologue_for_device(
             state,
             device_handle,
             logical_device,
             &staging_data,
-            completed,
         )?)
     } else {
         None
@@ -154,10 +152,11 @@ pub(super) fn render_to(
     command_buffer.wait_until_completed();
 
     // GPU is done — record the ring row as retired so the ring guard knows it is
-    // safe to reuse.  We record `completed` (the timeline value at prologue time);
-    // future `wait_required` checks will see tok <= device_retired() and not stall.
+    // safe to reuse.  We record the current `device_retired` value; future
+    // `wait_required` checks will see tok <= device_retired() and not stall.
     if let Some(row) = prologue_row {
         if let Some(ld) = state.devices.get(&device_handle) {
+            let completed = super::context::device_retired(state, device_handle);
             super::frame_table::record_submission_for_device(ld, row, completed);
         }
     }

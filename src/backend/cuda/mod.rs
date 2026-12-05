@@ -5587,7 +5587,11 @@ impl GpuBackend for CudaBackend {
         Ok(handle)
     }
 
-    fn unlocked_compute_prepare(&self, shader: ShaderHandle) -> Option<super::UnlockedComputePrepare> {
+    fn unlocked_compute_prepare(
+        &self,
+        shader: ShaderHandle,
+        _debug_name: Option<&str>,
+    ) -> Option<super::UnlockedComputePrepare> {
         let record = self.shaders.get(&shader)?.clone();
         let ctx = Arc::clone(&self.device(record.device).ok()?.ctx);
         let compiler = Arc::clone(&self.slang_compiler);

@@ -8,7 +8,6 @@ use crate::backend::BufferHandle;
 use crate::context::Context;
 use crate::error::GoldyError;
 use crate::timeline::TimelineValue;
-use crate::types::{BufferFlags, BufferKind};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
@@ -67,7 +66,7 @@ impl DepositExchangePool {
         let handle = {
             let mut backend = ctx.runtime().inner.backend.lock().unwrap();
             backend
-                .create_buffer(device, capacity, BufferKind::Scattered, None, BufferFlags::CPU_WRITABLE)
+                .alloc_deposit_staging_buffer(device, capacity)
                 .map_err(|e| ctx.classify(e))?
         };
         let mut entries = self.lock();
@@ -97,10 +96,16 @@ impl DepositExchangePool {
         offset: u64,
         data: &[u8],
     ) -> Result<(), GoldyError> {
-        let result = {
-            let mut backend = ctx.runtime().inner.backend.lock().unwrap();
-            backend.write_buffer(handle, offset, data)
-        };
+        let result = (|| -> anyhow::Result<()> {
+            let wait = {
+                let mut backend = ctx.runtime().inner.backend.lock().unwrap();
+                backend.write_buffer_start(handle, offset, data)?
+            };
+            if let Some(wait) = wait {
+                wait();
+            }
+            Ok(())
+        })();
         result.map_err(|e| ctx.classify(e))
     }
 
