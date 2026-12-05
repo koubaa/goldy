@@ -10298,7 +10298,10 @@ mod fusion_plan_tests {
         assert!(!second.compiles_pending());
 
         frame(&mut second);
-        assert!(second.compiles_pending(), "this scheme's own submit leaves its plan unmade");
+        assert!(
+            second.compiles_pending(),
+            "this scheme's own submit leaves its plan unmade"
+        );
         assert!(!first.compiles_pending(), "the settled scheme stays settled");
         frame(&mut second);
         assert_eq!(statuses(&second), [FusionRegionStatus::Compiling]);
