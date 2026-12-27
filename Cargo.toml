@@ -128,7 +128,7 @@ libtest-mimic = "0.8"
 proptest = { version = "1.12", default-features = false, features = ["std"] }
 
 # FLIP perceptual image comparison for screenshot tests
-nv-flip = "0.1"
+nv-flip = "0.2"
 png = "0.18"
 
 [features]
